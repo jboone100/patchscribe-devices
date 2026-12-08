@@ -1,0 +1,115 @@
+# Made by scripts/index.py: don't edit. PatchScribe's More synths reads it.
+version: 1
+definitions:
+  - id: "alesis.midiverb2"
+    manufacturer: "Alesis"
+    model: "Midiverb II"
+    status: "experimental"
+    path: "alesis/midiverb2.yaml"
+    size: 6374
+    sha256: "5ad7f66b13262dd1119efd14c208772259101e3bbf288f2eebaf7fcd65fbf076"
+    authors: ["Jeff Boone"]
+  - id: "alternatemode.drumkat"
+    manufacturer: "Alternate Mode"
+    model: "drumKAT"
+    status: "experimental"
+    path: "alternatemode/drumkat.yaml"
+    size: 100288
+    sha256: "c15d8d83547a06ba4d191eded63f470e5b8ccf6b02e47a319dc10df2d3ead9df"
+    authors: ["Jeff Boone"]
+  - id: "emu.procussion"
+    manufacturer: "E-mu"
+    model: "Procussion"
+    status: "experimental"
+    path: "emu/procussion.yaml"
+    size: 63605
+    sha256: "d571833476ca1151f4665a497b318adf4afcec44a081e68afb1582bd956399fb"
+    authors: ["Jeff Boone"]
+  - id: "korg.03rw"
+    manufacturer: "Korg"
+    model: "03R/W"
+    status: "experimental"
+    path: "korg/03rw.yaml"
+    size: 79259
+    sha256: "6d95dd16fccdbe67be8b15e3737fe633214718f9fbb07a974fd07bb7e1a8e024"
+    authors: ["Jeff Boone"]
+  - id: "korg.m1"
+    manufacturer: "Korg"
+    model: "M1"
+    status: "experimental"
+    path: "korg/m1.yaml"
+    size: 70055
+    sha256: "6c36b438bf4d07db1837d89bb4567ada5f6a04274374b281d0f08a3b16868ad8"
+    authors: ["Jeff Boone"]
+  - id: "roland.d50"
+    manufacturer: "Roland"
+    model: "D-50"
+    status: "experimental"
+    path: "roland/d50.yaml"
+    size: 38966
+    sha256: "3ecd951df62b830b3c17c73ba1d1461a6db2b03b7a9856d529f48084049675e1"
+    authors: ["Jeff Boone"]
+  - id: "roland.jv1080"
+    manufacturer: "Roland"
+    model: "JV-1080"
+    status: "experimental"
+    path: "roland/jv1080.yaml"
+    size: 160545
+    sha256: "be249b5269c34cb17645643e046b3118009e8a7d59bd6ac9ff2e2cdd714dd49a"
+    authors: ["Jeff Boone"]
+  - id: "roland.td10"
+    manufacturer: "Roland"
+    model: "TD-10"
+    status: "experimental"
+    path: "roland/td10.yaml"
+    size: 44787
+    sha256: "12b075d0d5838fde16fea7fea701aadb98994ed73d580501f95f54834dd2082e"
+    authors: ["Jeff Boone"]
+  - id: "roland.td10x"
+    manufacturer: "Roland"
+    model: "TD-10 (TDW-1)"
+    status: "experimental"
+    path: "roland/td10x.yaml"
+    size: 55515
+    sha256: "57db1efd04549168f4c813accb1eeb6f804214a7c2d9b214592a71e8a5a6cddb"
+    authors: ["Jeff Boone"]
+  - id: "roland.td27"
+    manufacturer: "Roland"
+    model: "TD-27"
+    status: "experimental"
+    path: "roland/td27.yaml"
+    size: 136138
+    sha256: "2694af2dea7bcc6d236d7a476873f08ab5135051a354d0ff57258bafe1d2b3b5"
+    authors: ["Jeff Boone"]
+  - id: "roland.u220"
+    manufacturer: "Roland"
+    model: "U-220"
+    status: "experimental"
+    path: "roland/u220.yaml"
+    size: 24962
+    sha256: "adf274bf799b6e80575aaf5e82cbb8b8aaf676092fbd00e1c231a09a0114890d"
+    authors: ["Jeff Boone"]
+  - id: "yamaha.dx7"
+    manufacturer: "Yamaha"
+    model: "DX7"
+    status: "experimental"
+    path: "yamaha/dx7.yaml"
+    size: 21123
+    sha256: "c77c06e5f32c46a0b1e5bf0c19253b83064881bfc2ca57829c404b63e0b422fb"
+    authors: ["Jeff Boone"]
+  - id: "yamaha.tx7"
+    manufacturer: "Yamaha"
+    model: "TX7"
+    status: "experimental"
+    path: "yamaha/tx7.yaml"
+    size: 24162
+    sha256: "0327b1b5fec917c05bd08702039dbc94bcd3f14386fd34a78af53605bfba223b"
+    authors: ["Jeff Boone"]
+  - id: "yamaha.tx81z"
+    manufacturer: "Yamaha"
+    model: "TX81Z"
+    status: "experimental"
+    path: "yamaha/tx81z.yaml"
+    size: 44451
+    sha256: "7c1c19f510afa7b7467cbcc8c0e2baa20af521da062a75efdd045e8880829fd7"
+    authors: ["Jeff Boone"]

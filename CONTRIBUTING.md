@@ -70,6 +70,8 @@ One instrument per pull request. The check on it runs the same tools:
   request, so reviewers see the layout.
 
 A maintainer reviews the layout and the captures, and may ask for a capture of something specific.
+Once it's merged, `index.yaml` lists it (a workflow updates it), and PatchScribe users can install it
+from **More synths...** in the synth picker, with no app update.
 
 ## Your contribution's license
 

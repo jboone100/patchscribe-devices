@@ -1,0 +1,36 @@
+# Keeps index.yaml, the catalogue PatchScribe's More synths reads, in step with the definitions on
+# main: after a definition is merged, scripts/index.py lists it (id, maker, model, status, size and
+# SHA-256) and the result is committed here. Contributors don't need to run it.
+name: Update the catalogue index
+
+on:
+  push:
+    branches: [main]
+    paths: ['**/*.yaml', '!index.yaml', 'scripts/index.py']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: index
+  cancel-in-progress: false
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: pip install --quiet pyyaml
+      - run: scripts/index.py
+      - name: Commit it if it changed
+        run: |
+          if git diff --quiet -- index.yaml; then
+            echo "index.yaml is up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.yaml
+          git commit -m "Index: update the catalogue" -m "Signed-off-by: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
+          git push

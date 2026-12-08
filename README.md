@@ -34,9 +34,10 @@ needs an app release.
 
 ## Using a definition
 
-The definitions here are built into PatchScribe, so there's nothing to install for these. A new
-definition reaches the app with its next update; an in-app browser to install them directly is
-planned.
+In PatchScribe's synth picker, **More synths...** lists every definition here and installs the ones
+the app doesn't have built in: each is checked against [index.yaml](index.yaml) (its size and SHA-256)
+and validated before it's installed. A project made with an installed definition keeps a copy of
+it, so the project opens on any Mac. The definitions above are all built into PatchScribe already.
 
 ## Adding an instrument
 
