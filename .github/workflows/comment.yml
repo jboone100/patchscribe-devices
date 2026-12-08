@@ -1,0 +1,54 @@
+# Posts the definition check's result on its pull request, with a link to the editor images. A
+# separate workflow because the check runs without write access (a pull request from a fork gets a
+# read-only token); this one runs from main's copy, reads only the check's artifact, and runs no code
+# from the pull request.
+name: Comment on the pull request
+
+on:
+  workflow_run:
+    workflows: ["Check definitions"]
+    types: [completed]
+
+permissions:
+  pull-requests: write
+  actions: read
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: result
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          pr="$(tr -cd '0-9' < pr.txt)"
+          [[ -n "$pr" ]] || exit 0
+          run="https://github.com/$REPO/actions/runs/$RUN_ID"
+          artifact="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "screenshots") | .id')"
+          {
+            echo "<!-- patchscribe-check -->"
+            if [[ "$CONCLUSION" == success ]]; then echo "**Definition check passed.**"; else echo "**Definition check failed** ([the run]($run))."; fi
+            echo
+            head -c 60000 summary.md
+            echo
+            if [[ -n "$artifact" ]]; then
+              echo "The editor these definitions make, every card: [download the images]($run/artifacts/$artifact) (kept 30 days)."
+            fi
+          } > body.md
+          # One comment per pull request, updated on each run.
+          existing="$(gh api "repos/$REPO/issues/$pr/comments" --paginate --jq '.[] | select(.body | startswith("<!-- patchscribe-check -->")) | .id' | head -1)"
+          if [[ -n "$existing" ]]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F body=@body.md > /dev/null
+          else
+            gh pr comment "$pr" -R "$REPO" --body-file body.md
+          fi

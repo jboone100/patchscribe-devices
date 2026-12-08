@@ -1,0 +1,271 @@
+# Roland U-220 RS-PCM Sound Module
+#
+# Structure verified against hardware captures on 2026-10-26 (captures/u220/, not committed):
+# every address, size and slot count comes from real replies. Parameter bitfields and ranges are
+# transcribed from the owner's manual pp. 146-149 (Tables 1-4 memory layout, 9-15 individual
+# parameters) and checked against all 64 patches, 128 timbres and 4 rhythm setups:
+#   - no two fields overlap, and every value is in range except the factory oddities below
+#   - reverb.time: the manual's individual table says 0..31, but captures use the full 6 bits (0..63)
+#   - part output 5/6 (patches 47, 48) and vib waveform 10 (13 timbres) are undocumented values;
+#     both ranges take their whole field (0..7, 0..15), the unnamed values shown as numbers, so
+#     nothing clamps them (the validator flags a captured value outside its range)
+#   - factory records set "reserved" bits in two fixed patterns; undescribed bits are preserved as-is
+#   - individual-parameter writes verified on the unit (2026-10-26). Hardware overrides the manual:
+#     part Level is 10 05 n7 and Output Assign 10 05 n8 (Table 12 prints them swapped), and
+#     rhythm key D7 is 11 62 00 (Table 15 prints 11 63 00)
+# Display functions used here (sens27, bend_lower, tone_media, mute_key, ctrl_cc, channel_or_off)
+# are the manual's value lists (Tables 10-15), and u220_tone its Preset Tone List (pp. 126-128: tone
+# number value + 1, as the captures' timbre names confirm), implemented in core/include/patchscribe/display.h.
+# The two semitone scales print one value short in the manual ("0...27 : -36, -24, -12 ... +12" and
+# "0...15 : -36, -24, -12 ... 0"); the captures settle them: 14 is the neutral value in every timbre,
+# 26 the highest used and 12 (-2) the usual bend, so 0 = -36, 1 = -24, then value - 14. Values 27 and
+# 15 never appear and read +13 and +1; check on the front panel what they show.
+
+schema: patchscribe/device/v0
+id: roland.u220
+manufacturer: Roland
+model: U-220
+family: [U-20]                 # the U-20 keyboard shares the sound engine; not verified
+status: experimental
+authors: [ "Jeff Boone" ]
+docs: [ "U-220 Owner's Manual, Roland Exclusive Messages (p. 139) and MIDI Implementation (p. 143)" ]
+editor: cards                  # every patch type as cards, worked out from its sections and repeats (definitions/SCHEMA.md)
+
+midi:
+  device_id:
+    name: Device ID
+    default: 0x10              # shown as 17 on the front panel (SETUP / MIDI / Device ID)
+    range: [0x00, 0x1F]
+    display: "value + 1"
+  identify: { area: setup }    # an RQ1 for the 8-byte setup area, answered on the unit's device ID (verified 2026-10-26: 0x10)
+  timing:
+    bytes_per_second: 3125
+    gap_after_message_ms: 20   # Roland one-way transfer: at least 20 ms between messages
+    gap_after_bulk_ms: 50
+
+# Roland address space: 3 bytes, 7 bits each (aa bb cc = aa*16384 + bb*128 + cc).
+# Every data byte is sent as two nibbles, low nibble first, and one ADDRESS UNIT IS ONE NIBBLE,
+# so a 128-unit block holds 64 real bytes. Replies come as DT1 messages of at most 128 nibbles,
+# and the unit trims a request to the block that exists at that address.
+addressing:
+  address_bytes: 3
+  address_bits: 7
+  encoding: nibbles_lo_hi
+  unit: nibble
+  max_data_per_message: 128    # nibbles
+
+messages:
+  request:  "F0 41 {dev} 2B 11 {address} {size} {checksum:roland(address, size)} F7"   # RQ1
+  data_set: "F0 41 {dev} 2B 12 {address} {data} {checksum:roland(address, data)} F7"   # DT1
+
+# Data areas. Sizes are in real bytes (after de-nibbling); address strides are in nibbles.
+areas:
+  setup:                       # system settings (master tune, device ID, ...)
+    address: 00 00 00
+    size: 8
+  patch_temp:                  # the patch currently playing (edit buffer)
+    address: 00 06 00
+    size: 80
+  timbre_temp:                 # the 6 timbres the current patch's parts play
+    address: 00 10 00
+    size: 32
+    count: 6
+    stride: 00 01 00           # timbre n at 00 10 00 + (n-1) * 00 01 00
+  rhythm_temp:                 # the current rhythm setup
+    address: 00 20 00
+    size: 784
+  timbre_memory:
+    address: 02 00 00
+    size: 32
+    count: 128
+    stride: 00 00 40           # 32 bytes = 64 nibbles, packed back to back
+  patch_memory:
+    address: 03 00 00
+    size: 80
+    count: 64
+    stride: 00 01 20           # 80 bytes = 160 nibbles
+  rhythm_memory:
+    address: 05 00 00
+    size: 784
+    count: 4
+    stride: 00 0C 20           # 784 bytes = 1568 nibbles
+  maps:                        # 07 00 00 .. 07 1F 7F, 2048 bytes; contents not decoded yet
+    address: 07 00 00
+    size: 2048
+    # Before the battery swap an RQ1 for 00 53 00 nibbles here returned 5312 bytes, but everything
+    # past 07 20 00 was a byte-for-byte copy of patch memory. Since the swap the unit stops at
+    # 07 1F 7F and does not answer RQ1 at 07 20 00 or above.
+
+patches:
+  patch:
+    label: Patch
+    size: 80
+    word: le16                 # offsets name a 16-bit little-endian word; bits are within that word
+    name: { offset: 0, length: 12, charset: ascii, param: "10 04 00", param_encoding: nibbles_lo_hi }
+    area: patch_temp
+    # A patch's 6 parts play timbres by number, so recalling a patch exactly means restoring the
+    # patch AND the 6 temporary timbres (an edited timbre may not match any memory slot).
+    recall_with: [ timbre_temp ]
+    # Heard on each part's receive channel (and the rhythm part's): Patch / Part / MIDI / Rx Ch.
+    plays_on: [ "patch:part1.rx_channel", "patch:part2.rx_channel", "patch:part3.rx_channel",
+                "patch:part4.rx_channel", "patch:part5.rx_channel", "patch:part6.rx_channel" ]
+    param_message: data_set     # one 7-bit value per individual-parameter address (Tables 10-12)
+    parameters:
+      # Chorus
+      - { id: "chorus.rate", name: "Chorus Rate", offset: 0x0C, bits: { shift: 0, width: 5 }, range: [0, 31], param: "10 04 1C", group: "Chorus" }
+      - { id: "chorus.level", name: "Chorus Level", offset: 0x0C, bits: { shift: 6, width: 5 }, range: [0, 31], param: "10 04 1A", group: "Chorus" }
+      - { id: "chorus.depth", name: "Chorus Depth", offset: 0x0C, bits: { shift: 11, width: 5 }, range: [0, 31], param: "10 04 1D", group: "Chorus" }
+      - { id: "chorus.feedback", name: "Chorus Feedback", offset: 0x0E, bits: { shift: 7, width: 6 }, range: [1, 63], param: "10 04 1E", display: "value - 32", group: "Chorus" }
+      - { id: "chorus.type", name: "Chorus Type", offset: 0x0E, bits: { shift: 13, width: 3 }, range: [0, 4], param: "10 04 18", enum: ["Chorus1", "Chorus2", "FB-Chorus", "Flanger", "Short Delay"], group: "Chorus" }
+      - { id: "chorus.delay", name: "Chorus Delay", offset: 0x10, bits: { shift: 0, width: 5 }, range: [0, 31], param: "10 04 1B", group: "Chorus" }
+      - { id: "chorus.out_mode", name: "Chorus Out Mode", offset: 0x12, bits: { shift: 15, width: 1 }, range: [0, 1], param: "10 04 19", enum: ["Pre Rev", "Post Rev"], group: "Chorus" }
+      # Reverb
+      - { id: "reverb.time", name: "Reverb/Delay Time", offset: 0x0E, bits: { shift: 0, width: 6 }, range: [0, 63], param: "10 04 20", group: "Reverb" }
+      - { id: "reverb.delay_feedback", name: "Delay Feedback", offset: 0x10, bits: { shift: 11, width: 5 }, range: [0, 31], param: "10 04 22", group: "Reverb" }
+      - { id: "reverb.level", name: "Reverb/Delay Level", offset: 0x12, bits: { shift: 0, width: 5 }, range: [0, 31], param: "10 04 21", group: "Reverb" }
+      - { id: "reverb.pre_delay", name: "Reverb Pre Delay", offset: 0x12, bits: { shift: 6, width: 5 }, range: [0, 31], automatable: false, group: "Reverb" }
+      - { id: "reverb.type", name: "Reverb/Delay Type", offset: 0x12, bits: { shift: 12, width: 3 }, range: [0, 7], param: "10 04 1F", enum: ["Room1", "Room2", "Room3", "Hall1", "Hall2", "Gate", "Delay", "CrossDelay"], group: "Reverb" }
+      # Controls
+      - { id: "ctrl1.cc", name: "Control 1 CC#", offset: 0x14, bits: { shift: 0, width: 7 }, range: [0, 63], param: "10 04 23", display: "ctrl_cc(value)", group: "Controls" }
+      - { id: "ctrl1.param", name: "Control 1 Parameter", offset: 0x14, bits: { shift: 8, width: 5 }, range: [0, 18], param: "10 04 24", enum: ["Timbre Level", "Env Attack", "Env Decay", "Env Sustain", "Env Release", "A.Bend Depth", "A.Bend Rate", "Detune Depth", "Vib Rate", "Vib Waveform", "Vib Depth", "Vib Delay", "Vib Rise Time", "Vib Mod Depth", "Chrs Level", "Chrs Rate", "Chrs Feedback", "Rev Level", "Dlay Feedback"], group: "Controls" }
+      - { id: "ctrl2.cc", name: "Control 2 CC#", offset: 0x16, bits: { shift: 0, width: 7 }, range: [0, 63], param: "10 04 25", display: "ctrl_cc(value)", group: "Controls" }
+      - { id: "ctrl2.param", name: "Control 2 Parameter", offset: 0x16, bits: { shift: 8, width: 5 }, range: [0, 18], param: "10 04 26", enum: ["Timbre Level", "Env Attack", "Env Decay", "Env Sustain", "Env Release", "A.Bend Depth", "A.Bend Rate", "Detune Depth", "Vib Rate", "Vib Waveform", "Vib Depth", "Vib Delay", "Vib Rise Time", "Vib Mod Depth", "Chrs Level", "Chrs Rate", "Chrs Feedback", "Rev Level", "Dlay Feedback"], group: "Controls" }
+      - { id: "ctrl3.cc", name: "Control 3 CC#", offset: 0x18, bits: { shift: 0, width: 7 }, range: [0, 63], param: "10 04 27", display: "ctrl_cc(value)", group: "Controls" }
+      - { id: "ctrl3.param", name: "Control 3 Parameter", offset: 0x18, bits: { shift: 8, width: 5 }, range: [0, 18], param: "10 04 28", enum: ["Timbre Level", "Env Attack", "Env Decay", "Env Sustain", "Env Release", "A.Bend Depth", "A.Bend Rate", "Detune Depth", "Vib Rate", "Vib Waveform", "Vib Depth", "Vib Delay", "Vib Rise Time", "Vib Mod Depth", "Chrs Level", "Chrs Rate", "Chrs Feedback", "Rev Level", "Dlay Feedback"], group: "Controls" }
+      # Rhythm part
+      - section: Rhythm Part
+        parameters:
+          - { id: "rhythm.voice_reserve", name: "Voice Reserve", offset: 0x1A, bits: { shift: 0, width: 5 }, range: [0, 30], param: "10 04 61" }
+          - { id: "rhythm.setup", name: "Rhythm Setup", offset: 0x1A, bits: { shift: 5, width: 2 }, range: [0, 3], param: "10 04 60", display: "value + 1" }
+          - { id: "rhythm.rx_channel", name: "Receive Channel", offset: 0x1A, bits: { shift: 8, width: 5 }, range: [0, 16], param: "10 04 62", display: "channel_or_off(value)" }
+          - { id: "rhythm.rx_hold", name: "Rx Hold", offset: 0x1A, bits: { shift: 13, width: 1 }, range: [0, 1], param: "10 04 66", enum: ["Off", "On"] }
+          - { id: "rhythm.rx_volume", name: "Rx Volume", offset: 0x1A, bits: { shift: 14, width: 1 }, range: [0, 1], param: "10 04 65", enum: ["Off", "On"] }
+          - { id: "rhythm.level", name: "Level", offset: 0x1C, bits: { shift: 0, width: 7 }, range: [0, 127], param: "10 04 63" }
+          - { id: "rhythm.level_boost", name: "Level Boost", offset: 0x1C, bits: { shift: 7, width: 1 }, range: [0, 1], param: "10 04 64", enum: ["Off", "On"] }
+      - repeat: { as: part, from: 1, count: 6, stride: 8, base: 0x1E }
+        section: "Part {part}"
+        table: [timbre, rx_channel, level, pan]
+        param_base: "10 05 00"    # part n at 10 05 (n-1)*10H; param is relative
+        param_stride: "00 00 10"
+        parameters:
+          # Checked on the unit 2026-11-04: changing it as a parameter copies memory timbre n into
+          # temporary timbre {part}; writing the whole patch (DT1 to 00 06 00) doesn't.
+          # Named as the U-220's timbre memory was last read (once a session, when the patch is shown).
+          - { id: "timbre", name: "Timbre", widget: menu, offset: 0x00, bits: { shift: 0, width: 7 }, range: [0, 127], param: 0x00, display: "value + 1", loads: timbre_temp, names: { area: timbre_memory } }
+          - { id: "rx_volume", name: "Rx Volume", offset: 0x00, bits: { shift: 7, width: 1 }, range: [0, 1], param: 0x0A, enum: ["Off", "On"] }
+          - { id: "voice_reserve", name: "Voice Reserve", offset: 0x00, bits: { shift: 8, width: 5 }, range: [0, 31], param: 0x01 }
+          - { id: "output", name: "Output Assign", offset: 0x00, bits: { shift: 13, width: 3 }, range: [0, 7], param: 0x08, enum: ["Dry", "Rev", "Cho", "Dir1", "Dir2", "5", "6", "7"] }
+          - { id: "rx_channel", name: "Receive Channel", offset: 0x02, bits: { shift: 0, width: 5 }, range: [0, 16], param: 0x02, display: "channel_or_off(value)" }
+          - { id: "level", name: "Level", offset: 0x02, bits: { shift: 5, width: 7 }, range: [0, 127], param: 0x07 }
+          - { id: "pan", name: "Pan", offset: 0x02, bits: { shift: 12, width: 4 }, range: [0, 15], param: 0x09, enum: ["7>", "6>", "5>", "4>", "3>", "2>", "1>", "><", "<1", "<2", "<3", "<4", "<5", "<6", "<7", "Rnd"] }
+          - { id: "key_low", name: "Key Range Low", offset: 0x04, bits: { shift: 0, width: 7 }, range: [0, 127], param: 0x03, display: "note(value)" }
+          - { id: "rx_hold", name: "Rx Hold", offset: 0x04, bits: { shift: 7, width: 1 }, range: [0, 1], param: 0x0C, enum: ["Off", "On"] }
+          - { id: "key_high", name: "Key Range High", offset: 0x04, bits: { shift: 8, width: 7 }, range: [0, 127], param: 0x04, display: "note(value)" }
+          - { id: "rx_pan", name: "Rx Pan", offset: 0x04, bits: { shift: 15, width: 1 }, range: [0, 1], param: 0x0B, enum: ["Off", "On"] }
+          - { id: "velo_level", name: "Velocity Level", offset: 0x06, bits: { shift: 0, width: 1 }, range: [0, 1], param: 0x05, enum: ["Above", "Below"] }
+          - { id: "velo_threshold", name: "Velocity Threshold", offset: 0x06, bits: { shift: 8, width: 7 }, range: [1, 127], param: 0x06 }
+
+  timbre:
+    label: Timbre
+    size: 32
+    word: le16
+    name: { offset: 0, length: 12, charset: ascii, param: "10 10 00", param_encoding: nibbles_lo_hi }
+    area: timbre_temp
+    plays_on: [ "patch:part{n}.rx_channel" ]   # temporary timbre n is part n's, heard on its receive channel
+    param_message: data_set
+    param_base: "10 10 00"        # temporary timbre n at 10 (10H + n - 1) 00 (Table 13); param is relative
+    param_stride: "00 01 00"
+    parameters:
+      # Tone
+      - { id: "tone_number", name: "Tone Number", widget: menu, offset: 0x0C, bits: { shift: 0, width: 7 }, range: [0, 127], param: 0x19, display: "u220_tone(value, tone_media)", group: "Tone" }
+      - { id: "tone_media", name: "Tone Media", widget: menu, offset: 0x0C, bits: { shift: 7, width: 5 }, range: [0, 31], param: 0x18, display: "tone_media(value)", group: "Tone" }
+      # Pitch
+      - { id: "detune_depth", name: "Detune Depth", offset: 0x0C, bits: { shift: 12, width: 4 }, range: [0, 15], param: 0x29, group: "Pitch" }
+      - { id: "pitch.fine", name: "Pitch Shift Fine", offset: 0x12, bits: { shift: 0, width: 7 }, range: [14, 114], param: 0x22, display: "value - 64", group: "Pitch" }
+      - { id: "pitch.coarse", name: "Pitch Shift Coarse", offset: 0x12, bits: { shift: 8, width: 6 }, range: [8, 56], param: 0x21, display: "value - 32", group: "Pitch" }
+      - { id: "bend.lower", name: "Bend Range Lower", offset: 0x14, bits: { shift: 0, width: 5 }, range: [0, 15], param: 0x23, display: "bend_lower(value)", group: "Pitch" }
+      - { id: "bend.upper", name: "Bend Range Upper", offset: 0x14, bits: { shift: 5, width: 4 }, range: [0, 12], param: 0x24, group: "Pitch" }
+      - { id: "auto_bend.depth", name: "Auto Bend Depth", offset: 0x14, bits: { shift: 9, width: 5 }, range: [0, 27], param: 0x27, display: "sens27(value)", group: "Pitch" }
+      - { id: "pitch.poly_press", name: "Pitch Poly Press Sens", offset: 0x16, bits: { shift: 0, width: 5 }, range: [0, 27], param: 0x26, display: "sens27(value)", group: "Pitch" }
+      - { id: "pitch.ch_press", name: "Pitch Channel Press Sens", offset: 0x16, bits: { shift: 5, width: 5 }, range: [0, 27], param: 0x25, display: "sens27(value)", group: "Pitch" }
+      - { id: "auto_bend.rate", name: "Auto Bend Rate", offset: 0x16, bits: { shift: 10, width: 4 }, range: [0, 15], param: 0x28, group: "Pitch" }
+      # Level
+      - { id: "velo_sens", name: "Velocity Sens", offset: 0x0E, bits: { shift: 0, width: 4 }, range: [1, 15], param: 0x1B, display: "value - 8", group: "Level" }
+      - { id: "level_ch_press", name: "Level Channel Press Sens", offset: 0x0E, bits: { shift: 4, width: 4 }, range: [1, 15], param: 0x1C, display: "value - 8", group: "Level" }
+      - { id: "level", name: "Timbre Level", offset: 0x0E, bits: { shift: 8, width: 7 }, range: [0, 127], param: 0x1A, group: "Level" }
+      # Envelope
+      - { id: "env.attack", name: "Env Attack Rate", offset: 0x10, bits: { shift: 0, width: 4 }, range: [1, 15], param: 0x1D, display: "value - 8", group: "Envelope" }
+      - { id: "env.decay", name: "Env Decay Rate", offset: 0x10, bits: { shift: 4, width: 4 }, range: [1, 15], param: 0x1E, display: "value - 8", group: "Envelope" }
+      - { id: "env.sustain", name: "Env Sustain Level", offset: 0x10, bits: { shift: 8, width: 4 }, range: [1, 15], param: 0x1F, display: "value - 8", group: "Envelope" }
+      - { id: "env.release", name: "Env Release Rate", offset: 0x10, bits: { shift: 12, width: 4 }, range: [1, 15], param: 0x20, display: "value - 8", group: "Envelope" }
+      # Vibrato
+      - { id: "vib.mod_depth", name: "Vib Modulation Depth", offset: 0x18, bits: { shift: 4, width: 4 }, range: [0, 15], param: 0x2F, group: "Vibrato" }
+      - { id: "vib.delay", name: "Vib Delay", offset: 0x18, bits: { shift: 8, width: 4 }, range: [0, 15], param: 0x2D, group: "Vibrato" }
+      - { id: "vib.depth", name: "Vib Depth", offset: 0x18, bits: { shift: 12, width: 4 }, range: [0, 15], param: 0x2C, group: "Vibrato" }
+      - { id: "vib.rate", name: "Vib Rate", offset: 0x1A, bits: { shift: 0, width: 6 }, range: [0, 63], param: 0x2A, group: "Vibrato" }
+      - { id: "vib.waveform", name: "Vib Waveform", offset: 0x1A, bits: { shift: 8, width: 4 }, range: [0, 15], param: 0x2B, enum: ["Tri", "Sine", "Square", "SawUp", "SawDown", "Random1", "Random2", "Random3", "Random4", "9", "10", "11", "12", "13", "14", "15"], group: "Vibrato" }
+      - { id: "vib.rise_time", name: "Vib Rise Time", offset: 0x1C, bits: { shift: 0, width: 4 }, range: [0, 15], param: 0x2E, group: "Vibrato" }
+      - { id: "vib.ch_press", name: "Vib Channel Press Sens", offset: 0x1C, bits: { shift: 8, width: 4 }, range: [0, 15], param: 0x30, group: "Vibrato" }
+      - { id: "vib.poly_press", name: "Vib Poly Press Sens", offset: 0x1C, bits: { shift: 12, width: 4 }, range: [0, 15], param: 0x31, group: "Vibrato" }
+
+  rhythm_setup:
+    label: Rhythm Setup
+    size: 784
+    word: le16
+    name: { offset: 0, length: 12, charset: ascii, param: "11 00 00", param_encoding: nibbles_lo_hi }
+    area: rhythm_temp
+    plays_on: [ "patch:rhythm.rx_channel" ]    # the patch's rhythm part (Patch / R.Part / Rx Ch)
+    param_message: data_set
+    parameters:
+      - { id: "bend.lower", name: "Bend Range Lower", offset: 0x0C, bits: { shift: 0, width: 5 }, range: [0, 15], param: "11 00 18", display: "bend_lower(value)" }
+      - { id: "bend.upper", name: "Bend Range Upper", offset: 0x0C, bits: { shift: 5, width: 4 }, range: [0, 12], param: "11 00 19" }
+      # 64 instruments x 12 bytes for keys B1..D7 (MIDI 35..98); the word at 0x30E is reserved
+      - repeat: { as: key, from: 35, count: 64, stride: 12, base: 0x0E }
+        section: "Key {note(key)}"
+        table: [tone_number, level, pan, output]
+        param_base: "11 23 00"    # key B1 at 11 23 00, then one 00 01 00 step per key (Table 15)
+        param_stride: "00 01 00"
+        parameters:
+          - { id: "tone_number", name: "Tone Number", widget: menu, offset: 0x00, bits: { shift: 0, width: 7 }, range: [0, 127], param: 0x01, display: "u220_tone(value, tone_media)", group: "Tone" }
+          - { id: "tone_media", name: "Tone Media", widget: menu, offset: 0x00, bits: { shift: 7, width: 5 }, range: [0, 31], param: 0x00, display: "tone_media(value)", group: "Tone" }
+          - { id: "detune_depth", name: "Detune Depth", offset: 0x00, bits: { shift: 12, width: 4 }, range: [0, 15], param: 0x11, group: "Tone" }
+          - { id: "pitch.fine", name: "Pitch Shift Fine", offset: 0x02, bits: { shift: 0, width: 7 }, range: [14, 114], param: 0x0B, display: "value - 64", group: "Pitch" }
+          - { id: "pitch.coarse", name: "Pitch Shift Coarse", offset: 0x02, bits: { shift: 7, width: 5 }, range: [0, 27], param: 0x0A, display: "sens27(value)", group: "Pitch" }
+          - { id: "auto_bend.rate", name: "Auto Bend Rate", offset: 0x02, bits: { shift: 12, width: 4 }, range: [0, 15], param: 0x10, group: "Pitch" }
+          - { id: "auto_bend.depth", name: "Auto Bend Depth", offset: 0x04, bits: { shift: 0, width: 5 }, range: [0, 27], param: 0x0F, display: "sens27(value)", group: "Pitch" }
+          - { id: "pitch.poly_press", name: "Poly After Sens", offset: 0x04, bits: { shift: 5, width: 5 }, range: [0, 27], param: 0x0D, display: "sens27(value)", group: "Pitch" }
+          - { id: "pitch.ch_press", name: "Channel After Sens", offset: 0x04, bits: { shift: 10, width: 5 }, range: [0, 27], param: 0x0C, display: "sens27(value)", group: "Pitch" }
+          - { id: "env.mode", name: "Env Mode", offset: 0x04, bits: { shift: 15, width: 1 }, range: [0, 1], param: 0x06, enum: ["Sustain", "No Sustain"], group: "Envelope" }
+          - { id: "velo_sens", name: "Velocity Sens", offset: 0x06, bits: { shift: 0, width: 4 }, range: [0, 15], param: 0x05, group: "Output" }
+          - { id: "env.attack", name: "Env Attack Rate", offset: 0x06, bits: { shift: 4, width: 4 }, range: [1, 15], param: 0x07, display: "value - 8", group: "Envelope" }
+          - { id: "env.decay", name: "Env Decay Rate", offset: 0x06, bits: { shift: 8, width: 4 }, range: [1, 15], param: 0x08, display: "value - 8", group: "Envelope" }
+          - { id: "env.release", name: "Env Release Rate", offset: 0x06, bits: { shift: 12, width: 4 }, range: [1, 15], param: 0x09, display: "value - 8", group: "Envelope" }
+          - { id: "source_key", name: "Source Key", offset: 0x08, bits: { shift: 0, width: 7 }, range: [0, 127], param: 0x02, display: "note(value)", group: "Output" }
+          - { id: "mute", name: "Mute Inst", offset: 0x08, bits: { shift: 8, width: 7 }, range: [34, 98], param: 0x03, display: "mute_key(value)", group: "Output" }
+          - { id: "pan", name: "Pan", offset: 0x0A, bits: { shift: 0, width: 4 }, range: [0, 15], param: 0x13, enum: ["7>", "6>", "5>", "4>", "3>", "2>", "1>", "><", "<1", "<2", "<3", "<4", "<5", "<6", "<7", "Rnd"], group: "Output" }
+          - { id: "level", name: "Inst Level", offset: 0x0A, bits: { shift: 4, width: 5 }, range: [0, 31], param: 0x04, group: "Output" }
+          - { id: "output", name: "Output Assign", offset: 0x0A, bits: { shift: 9, width: 2 }, range: [0, 3], param: 0x12, enum: ["Dry", "Rev", "Cho", "Dir1"], group: "Output" }
+          - { id: "random_pitch", name: "Pitch Randomize", offset: 0x0A, bits: { shift: 11, width: 4 }, range: [0, 15], param: 0x0E, group: "Output" }
+
+  setup:
+    label: Setup
+    size: 8
+    word: le16
+    area: setup
+    recall: false              # system data: never sent on project load
+    # Word 0x04 bits 12-13 are set on this unit but undocumented; preserved as-is.
+    parameters:
+      - { id: "master_tune", name: "Master Tune", offset: 0x00, bits: { shift: 0, width: 8 }, range: [0, 255], automatable: false, display: "427.4 + value * 0.1" }
+      - { id: "lcd_contrast", name: "LCD Contrast", offset: 0x00, bits: { shift: 8, width: 4 }, range: [0, 15], automatable: false }
+      - { id: "reverb_sw", name: "Reverb Switch", offset: 0x00, bits: { shift: 12, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"] }
+      - { id: "chorus_sw", name: "Chorus Switch", offset: 0x00, bits: { shift: 13, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"] }
+      - { id: "rx_ctrl_channel", name: "Rx Control Channel", offset: 0x04, bits: { shift: 0, width: 5 }, range: [0, 16], automatable: false, display: "channel_or_off(value)" }
+      - { id: "patch_change", name: "Patch Change", offset: 0x06, bits: { shift: 0, width: 3 }, range: [0, 5], automatable: false, enum: ["Map1", "Map2", "Map3", "Map4", "Dir", "Off"] }
+      - { id: "timbre_change", name: "Timbre Change", offset: 0x06, bits: { shift: 4, width: 3 }, range: [0, 5], automatable: false, enum: ["Map1", "Map2", "Map3", "Map4", "Dir", "Off"] }
+      - { id: "rhythm_change", name: "Rhythm Change", offset: 0x06, bits: { shift: 8, width: 3 }, range: [0, 5], automatable: false, enum: ["Map1", "Map2", "Map3", "Map4", "Dir", "Off"] }
+      - { id: "rinst_assign", name: "R.Inst Assign", offset: 0x06, bits: { shift: 12, width: 3 }, range: [0, 5], automatable: false, enum: ["Map1", "Map2", "Map3", "Map4", "Dir", "Off"] }
+
+banks:
+  timbres:  { label: "Timbres (128)",       patch: timbre,       area: timbre_memory, slot_names: "{index + 1}" }
+  patches:  { label: "Patches (64)",        patch: patch,        area: patch_memory,  slot_names: "{index + 1}" }
+  rhythms:  { label: "Rhythm Setups (4)",   patch: rhythm_setup, area: rhythm_memory, slot_names: "{index + 1}" }

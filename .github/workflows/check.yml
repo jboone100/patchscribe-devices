@@ -1,0 +1,93 @@
+# Checks the definitions a pull request changes (all of them on main), the way CONTRIBUTING.md says:
+# each must load; one marked community or verified must also pass with its captures; and each one's
+# editor is drawn, kept with the run as the "screenshots" artifact. Runs with read-only access, so a
+# pull request from a fork can't change anything; comment.yml posts the result on the pull request.
+name: Check definitions
+
+on:
+  pull_request:
+    paths: ['**/*.yaml', '**/fixtures/**', 'scripts/**', '.github/workflows/**']
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # macOS, since the tools are Mac builds (the editor is drawn with the app's own code). Free on a
+    # public repository.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Contributions are dedicated under CC0 (CONTRIBUTING.md): every commit signed off.
+      - name: Commits signed off
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          missing=""
+          for commit in $(git rev-list --no-merges "$BASE"..HEAD); do
+            git show -s --format=%B "$commit" | grep -q '^Signed-off-by: ' \
+              || missing+="$(git show -s --format='%h %s' "$commit")"$'\n'
+          done
+          if [[ -n "$missing" ]]; then
+            echo "These commits aren't signed off (git commit -s; CONTRIBUTING.md, Your contribution's license):"
+            echo "$missing"
+            exit 1
+          fi
+
+      - name: Definitions to check
+        id: which
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -n "$BASE" ]]; then
+            # A definition changed, or its fixtures did.
+            git diff --name-only "$BASE"...HEAD \
+              | sed -n -e 's|^\([^/]*\)/\([^/]*\)\.yaml$|\1/\2.yaml|p' -e 's|^\([^/]*\)/fixtures/\([^/]*\)/.*|\1/\2.yaml|p' \
+              | grep -v '^docs/\|^\.github/' | sort -u > definitions.txt || true
+            # The checks themselves changed: every definition.
+            if git diff --name-only "$BASE"...HEAD | grep -q '^scripts/\|^\.github/'; then
+              ls */*.yaml > definitions.txt
+            fi
+          else
+            ls */*.yaml > definitions.txt
+          fi
+          cat definitions.txt
+          echo "count=$(wc -l < definitions.txt | tr -d ' ')" >> "$GITHUB_OUTPUT"
+
+      - name: Check
+        if: steps.which.outputs.count != '0'
+        run: xargs scripts/check.sh --screenshots screenshots < definitions.txt
+
+      - name: Keep the editor images
+        if: always() && steps.which.outputs.count != '0'
+        uses: actions/upload-artifact@v5
+        with:
+          name: screenshots
+          path: screenshots/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      # What comment.yml needs: the pull request's number and the summary.
+      - name: Keep the result for the comment
+        if: always() && github.event_name == 'pull_request'
+        run: |
+          mkdir -p result
+          echo "${{ github.event.pull_request.number }}" > result/pr.txt
+          cp summary.md result/ 2>/dev/null || echo "No definitions changed." > result/summary.md
+      - uses: actions/upload-artifact@v5
+        if: always() && github.event_name == 'pull_request'
+        with:
+          name: result
+          path: result/
+          retention-days: 7

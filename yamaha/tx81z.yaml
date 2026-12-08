@@ -1,0 +1,621 @@
+# Yamaha TX81Z — device definition (schema v0 draft)
+#
+# From the TX81Z Owner's Manual (English, 1987): System Exclusive Data Format (pp. 67-79): the
+# parameter change messages (p. 67), bulk data and dump requests (pp. 68-70), the VCED and ACED
+# parameter tables (pp. 71-72) and the voice bulk data formats (pp. 74-75). Value meanings from
+# SINGLE: Edit (pp. 12-23). Written without a unit: nothing here has been checked against a TX81Z.
+#
+# A voice is two dumps: VCED, the parameters the TX81Z shares with the DX21/27/100 (93 bytes, image
+# bytes 0-92, at their parameter numbers), and ACED, the TX81Z's own (23 bytes, image bytes 93-115).
+# The TX81Z sends ACED then VCED when a voice is selected (p. 68), and "if VCED is received alone,
+# the ACED edit buffer will be initialized", so they're sent in that order too. The request for
+# both is the ACED request (p. 70).
+#
+# Read from the manual, to check on a unit:
+#   - The ACED header is printed "LM .. 8976AE" with two marks between LM and 8976; taken as two
+#     spaces. The checksum covers the header ("these characters are considered to be part of the
+#     data", p. 68).
+#   - The 32-voice dump is printed "F0 43 0n 04 10 00", but it's 20 00 (4096 in 7-bit bytes), as a
+#     real bank shows (preset bank A, captures/tx81z/bank-a.syx, 2026-12-02: all 32 voices read and
+#     re-encode byte for byte). Its names are taken over the service manual's (A02 "Uprt piano").
+#   - VCED's release rate is listed 1-15, VMEM's 0-15: the range is 0-15 so stored data isn't changed.
+#   - Portamento mode 0/1 is taken as Full time / Fingered (the LCD shows "Full Time Porta"); the
+#     manual doesn't give the order.
+#   - VCED 70 (chorus, "set 0") and 87-92 (the DX21's pitch EG, not used in the TX81Z) are kept as
+#     they are and not shown.
+#   - The operators' ratios (coarse and fine, shown as the ratio they make together) aren't in the
+#     manual, which gives only their range (0.50-27.57): they're mgregory22.me's table, written down
+#     from a TX81Z's display, which matches that range and Jacob Vosmaer's derivation of the coarse
+#     ratios (within 0.04, the unit's values running low and truncated). Coarse 0-3 take fine 0-7
+#     (the unit ignores more), shown as fine 7 above that. Fixed frequencies stay numbers: the manual
+#     gives the ranges (255 Hz-32 kHz) but not how coarse and fine pick a frequency in them.
+#   - The algorithm chart is on the pull-out card, not in the manual: the chart below is from a picture
+#     of that card the founder found (2026-12-02).
+#   - Operator on/off (VCED 93) is "Operator 4-1 On/Off (bits 0-3)": taken as OP4 = bit 0.
+# New records start as the service manual's INITIAL VOICE DATA (Initialize Voice, p. 9), except
+# the footswitch settings it doesn't list, and the name. Its ratio 1.00 is coarse 4 (the table above).
+#
+# Performances (PCED, the edit buffer, pp. 69-70 and 73; PMEM, the 32 performances, pp. 69 and 76):
+#   - The manual gives PCED parameter changes subgroup 3 (13h), as it does ACED's and the remote
+#     switches'. ACED (0-22) and the switches (64-75) fit together in one subgroup, but PCED's 0-109
+#     overlap both, while subgroup 0 (10h) holds only numbers 123-127 (system, effects, micro tuning,
+#     program change table): PCED is taken to be 10h, to check on a unit.
+#   - A voice number is 0-159 (I01-I32, A01-D32) in two parameters, its MSB (PCED 1) and LSB (2): a
+#     change sends both.
+#   - PMEM holds the 24 performances PF01-PF24 and the 8 initial performances (p. 69); slots 25-32
+#     are those.
+#   - Whether receiving a PCED dump switches the TX81Z to performance mode isn't said.
+#
+# System setup (SYS, the setup dumps S0 and S1, pp. 69 and 77-78, the same in the service manual):
+#   - System parameter changes are numbered 123 under subgroup 0, with a parameter number and data
+#     (p. 67); the numbers aren't listed, so they're taken to be the SYS bytes' addresses, 0-10.
+#   - P. Change's values are taken in the LCD's order (off, com, ind); the others are in the table.
+#   - The ID bytes (11-26) are the greeting message (p. 46), shown as the setup's name.
+#   - Changing the basic receive channel moves the TX81Z off the channel PatchScribe sends on.
+#   - Memory protect is set on at power-up and after bulk data arrives (p. 27).
+# Not yet described:
+#   - Effect parameter changes (number 124, p. 67): their numbers aren't listed, so an effect
+#     edit sends the whole effect dump.
+#
+# Effects (S2, p. 69: the delay, pan and chord effects, pp. 29-31): neither TX81Z manual gives the
+# 55 bytes' layout. It's read from the DX11's factory effect data (SysexDB #1939, kept locally as
+# captures/tx81z/dx11-factory-effects-s2.syx), whose first message has this header and size; the
+# DX11's sets S2-S5 decode the same way, but a TX81Z dump is still to check against:
+#   - 0-3 the delay: time (0.01-1.28 s), pitch shift (24 is 0), feedback, level; 4-6 the pan:
+#     select, direction, range; 7-54 the chords, 4 notes for each key from C to B.
+#   - Effects are chosen per performance (Effect select), so they're shown beside the performance.
+#   - New effect data starts with no delay or pan and each chord as its key alone (a choice: the
+#     TX81Z's own initial effect data isn't printed).
+#
+# Micro tuning (MCRTE0, MCRTE1, pp. 31, 68-69 and 77): the user octave (C-B, 12 keys) and the full
+# keyboard (128 keys), each key a note, 13-108 (C#-1 to C7), and a fine tuning in 64ths of a
+# semitone, 0-32 up and 33-63 for -31 to -1 (p. 68).
+#   - The manual prints the full keyboard dump's size as 00 22, the octave's; its data size, 266,
+#     is 02 0A, which is used.
+#   - A micro tune parameter change sends a key's note and fine tuning together: changing either
+#     sends both.
+#   - New tables start equal-tempered: each key its own note, fine 0 (the full keyboard's keys
+#     below C#-1 and above C7 at those notes). The unit's own initial tables aren't printed.
+
+schema: patchscribe/device/v0
+id: yamaha.tx81z
+manufacturer: Yamaha
+model: TX81Z
+family: [DX21, DX27, DX100]   # VCED compatible; the ACED settings are the TX81Z's own
+status: experimental
+authors: [ "Jeff Boone" ]
+docs: [ "TX81Z Owner's Manual: System Exclusive Data Format (pp. 67-79), SINGLE: Edit (pp. 12-23)",
+        "TX81Z Service Manual: Initialize Voice (p. 9)", "TX81Z algorithm chart (the panel's pull-out card)" ]
+
+midi:
+  middle_c_octave: 3                  # transpose 24 is "Middle C = C3" (p. 22)
+  identify: { request: vced_request, reply: vced_dump }
+  device_id:
+    name: Basic Receive Channel
+    default: 0
+    range: [0, 15]
+    display: "value + 1"
+  timing:
+    bytes_per_second: 3125
+    gap_after_message_ms: 1
+    gap_after_bulk_ms: 120            # to be tuned against hardware
+
+editor: cards
+
+messages:
+  vced_dump:     "F0 43 0{dev} 03 00 5D {data} {checksum:yamaha(data)} F7"
+  aced_dump:     "F0 43 0{dev} 7E 00 21 'LM  8976AE' {data} {checksum:yamaha(text, data)} F7"
+  vced_request:  "F0 43 2{dev} 03 F7"
+  voice_request: "F0 43 2{dev} 7E 'LM  8976AE' F7"   # ACED + VCED
+  bank_dump:     "F0 43 0{dev} 04 20 00 {data} {checksum:yamaha(data)} F7"
+  bank_request:  "F0 43 2{dev} 04 F7"
+  vced_change:   "F0 43 1{dev} 12 {param_lo} {value} F7"   # group 4, subgroup 2
+  pced_dump:     "F0 43 0{dev} 7E 00 78 'LM  8976PE' {data} {checksum:yamaha(text, data)} F7"
+  pced_request:  "F0 43 2{dev} 7E 'LM  8976PE' F7"
+  pmem_dump:     "F0 43 0{dev} 7E 13 0A 'LM  8976PM' {data} {checksum:yamaha(text, data)} F7"
+  pmem_request:  "F0 43 2{dev} 7E 'LM  8976PM' F7"
+  pced_change:   "F0 43 1{dev} 10 {param_lo} {value} F7"   # group 4, subgroup 0: see the header
+  sys_dump:      "F0 43 0{dev} 7E 00 25 'LM  8976S0' {data} {checksum:yamaha(text, data)} F7"
+  sys_request:   "F0 43 2{dev} 7E 'LM  8976S0' F7"
+  sys_change:    "F0 43 1{dev} 10 7B {param_lo} {value} F7"   # group 4, subgroup 0, number 123
+  pct_dump:      "F0 43 0{dev} 7E 02 0A 'LM  8976S1' {data} {checksum:yamaha(text, data)} F7"
+  pct_request:   "F0 43 2{dev} 7E 'LM  8976S1' F7"
+  pct_change:                                            # number 127: a program's entry, high then low
+    template: "F0 43 1{dev} 10 7F {param_lo} {msb} {lsb} F7"
+    fields:
+      msb: "floor(value / 128)"
+      lsb: "value - floor(value / 128) * 128"
+  effect_dump:   "F0 43 0{dev} 7E 00 41 'LM  8976S2' {data} {checksum:yamaha(text, data)} F7"
+  effect_request: "F0 43 2{dev} 7E 'LM  8976S2' F7"
+  mto_dump:      "F0 43 0{dev} 7E 00 22 'LM  MCRTE0' {data} {checksum:yamaha(text, data)} F7"
+  mto_request:   "F0 43 2{dev} 7E 'LM  MCRTE0' F7"
+  mtf_dump:      "F0 43 0{dev} 7E 02 0A 'LM  MCRTE1' {data} {checksum:yamaha(text, data)} F7"
+  mtf_request:   "F0 43 2{dev} 7E 'LM  MCRTE1' F7"
+  mto_change:                                            # number 125: a key's note, then its fine tuning
+    template: "F0 43 1{dev} 10 7D {param_lo} {hi} {lo} F7"
+    fields: { hi: note, lo: fine }
+  mtf_change:                                            # number 126, the same for the full keyboard
+    template: "F0 43 1{dev} 10 7E {param_lo} {hi} {lo} F7"
+    fields: { hi: note, lo: fine }
+  pced_voice:                                            # a voice number, 0-159: its MSB, then its LSB
+    template: "F0 43 1{dev} 10 {param_lo} {msb} F7 F0 43 1{dev} 10 {lsb_param} {lsb} F7"
+    fields:
+      msb: "floor(value / 128)"
+      lsb_param: "param + 1"
+      lsb: "value - floor(value / 128) * 128"
+  aced_change:   "F0 43 1{dev} 13 {param_lo} {value} F7"   # group 4, subgroup 3
+
+enums:
+  on_off: [ "Off", "On" ]
+  osc_mode: [ "Ratio", "Fixed" ]
+  fix_range: [ "255 Hz", "510 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz", "32 kHz" ]
+  osc_wave: [ "W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8" ]
+  eg_shift: [ "Off", "48 dB", "24 dB", "12 dB" ]
+  lfo_wave: [ "Saw up", "Square", "Triangle", "S/hold" ]
+  poly_mono: [ "Poly", "Mono" ]
+  porta_mode: [ "Full time", "Fingered" ]
+  reverb: [ "Off", "1", "2", "3", "4", "5", "6", "7" ]
+  rx_channel: [ "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "Omni" ]
+  out_assign: [ "Off", "I", "II", "I+II" ]
+  lfo_select: [ "Off", "Inst 1", "Inst 2", "Vib" ]
+  micro_table: [ "Octave", "Full", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11" ]   # the LCD's order, "Oct. / Full / 1-11" (p. 41)
+  assign_mode: [ "Normal", "Alternate" ]
+  effect: [ "Off", "Delay", "Pan", "Chord" ]
+  pc_mode: [ "Off", "Common", "Individual" ]             # the LCD's order, "off, com, ind" (p. 25)
+  global_switch: [ "Off", "Normal", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "G11", "G12", "G13", "G14", "G15", "G16" ]
+  note_filter: [ "All", "Odd", "Even" ]
+  tx_channel: [ "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16" ]
+  pan_source: [ "LFO", "Velocity", "Note" ]
+  pan_direction: [ "I-II", "II-I" ]
+  # A chord note, in semitones from the key played (stored 0-48, 24 the key itself), or none: 49,
+  # the "*" the LCD shows for a note not set (p. 31), as in the DX11's factory effect data.
+  chord_note: [ "-24", "-23", "-22", "-21", "-20", "-19", "-18", "-17", "-16", "-15", "-14", "-13", "-12", "-11", "-10", "-9", "-8", "-7", "-6", "-5", "-4", "-3", "-2", "-1", "0", "+1", "+2", "+3", "+4", "+5", "+6", "+7", "+8", "+9", "+10", "+11", "+12", "+13", "+14", "+15", "+16", "+17", "+18", "+19", "+20", "+21", "+22", "+23", "+24", "Off" ]
+  key: [ "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B" ]
+  # A performance's voice, 0-159: internal I01-I32, then the preset banks A-D with their names
+  # (the service manual's PRESET VOICE NAME, p. 7; D07 is printed with chevrons, taken as >>WOW<<).
+  voices: [
+    "I01", "I02", "I03", "I04", "I05", "I06", "I07", "I08",
+    "I09", "I10", "I11", "I12", "I13", "I14", "I15", "I16",
+    "I17", "I18", "I19", "I20", "I21", "I22", "I23", "I24",
+    "I25", "I26", "I27", "I28", "I29", "I30", "I31", "I32",
+    "A01 GrandPiano", "A02 Uprt piano", "A03 Deep Grd", "A04 HonkeyTonk", "A05 Elec Grand", "A06 Fuzz Piano", "A07 SkoolPiano", "A08 Thump Pno",
+    "A09 LoTine81Z", "A10 HiTine81Z", "A11 ElectroPno", "A12 NewElectro", "A13 DynomiteEP", "A14 DynoWurlie", "A15 Wood Piano", "A16 Reed Piano",
+    "A17 PercOrgan", "A18 16 8 4 2 F", "A19 PumpOrgan", "A20 <6 Tease>", "A21 Farcheeza", "A22 Small Pipe", "A23 Big Church", "A24 AnalogOrgn",
+    "A25 Thin Clav", "A26 EZ Clav", "A27 Fuzz Clavi", "A28 LiteHarpsi", "A29 RichHarpsi", "A30 Celeste", "A31 BriteCelst", "A32 Squeezebox",
+    "B01 Trumpet81Z", "B02 Full Brass", "B03 FlugelHorn", "B04 ChorusBras", "B05 FrenchHore", "B06 AteckBrass", "B07 SpitBoneBC", "B08 Horns BC",
+    "B09 MelloTenor", "B10 RaspAlto", "B11 Flute", "B12 Pan Floot", "B13 Basson", "B14 Oboe", "B15 Clarinet", "B16 Harmonica",
+    "B17 DoubleBass", "B18 BowCello", "B19 BoxCello", "B20 SoloViolin", "B21 HiString 1", "B22 LowString", "B23 Pizzicato", "B24 Harp",
+    "B25 ReverbStrg", "B26 SynString", "B27 Voices", "B28 HarmoPad", "B29 FanfarTpts", "B30 HiString 2", "B31 PercFlute", "B32 BreathOrgn",
+    "C01 NylonGuit", "C02 Guitar #1", "C03 TwelveStrg", "C04 Funky Pick", "C05 AllThatJaz", "C06 HeavyMetal", "C07 Old Banjo", "C08 Zither",
+    "C09 ElecBass 1", "C10 SqncrBass", "C11 SynFunkBas", "C12 ElecBass 2", "C13 AnalogBass", "C14 Jaco Bass", "C15 LatelyBass", "C16 MonophBass",
+    "C17 StadiumSol", "C18 TrumptSolo", "C19 BCSexyPhon", "C20 Lyrisyn", "C21 WarmSquare", "C22 Sync Lead", "C23 MellowSqar", "C24 Jazz Flute",
+    "C25 HeavyLead", "C26 Java Jive", "C27 Xylophone", "C28 GreatVibes", "C29 Sitar", "C30 Bell Pad", "C31 PlasticHit", "C32 DigiAnnie",
+    "D01 BaadBreath", "D02 VocalNuts", "D03 KrstlChoir", "D04 Metalimba", "D05 WaterGlass", "D06 BowedBell", "D07 >>WOW<<", "D08 Fuzzy Koto",
+    "D09 Spc Midiot", "D10 Gurgle", "D11 Hole in 1", "D12 Birds", "D13 MalibuNite", "D14 Helicopter", "D15 Flight Sim", "D16 Brthbells",
+    "D17 Storm Wind", "D18 Alarm Call", "D19 Recing Car", "D20 Whistling", "D21 Space Talk", "D22 Space Vibe", "D23 Timpani", "D24 FM Hi-Hats",
+    "D25 Bass Drum", "D26 Tube Bells", "D27 Noise Shot", "D28 Snare 1", "D29 Snare 2", "D30 Hand Drum", "D31 Synballs", "D32 Efem Toms"
+  ]
+  # What a program change selects (p. 77): a voice as above, or a performance.
+  program_targets: [
+    "I01", "I02", "I03", "I04", "I05", "I06", "I07", "I08",
+    "I09", "I10", "I11", "I12", "I13", "I14", "I15", "I16",
+    "I17", "I18", "I19", "I20", "I21", "I22", "I23", "I24",
+    "I25", "I26", "I27", "I28", "I29", "I30", "I31", "I32",
+    "A01 GrandPiano", "A02 Uprt piano", "A03 Deep Grd", "A04 HonkeyTonk", "A05 Elec Grand", "A06 Fuzz Piano", "A07 SkoolPiano", "A08 Thump Pno",
+    "A09 LoTine81Z", "A10 HiTine81Z", "A11 ElectroPno", "A12 NewElectro", "A13 DynomiteEP", "A14 DynoWurlie", "A15 Wood Piano", "A16 Reed Piano",
+    "A17 PercOrgan", "A18 16 8 4 2 F", "A19 PumpOrgan", "A20 <6 Tease>", "A21 Farcheeza", "A22 Small Pipe", "A23 Big Church", "A24 AnalogOrgn",
+    "A25 Thin Clav", "A26 EZ Clav", "A27 Fuzz Clavi", "A28 LiteHarpsi", "A29 RichHarpsi", "A30 Celeste", "A31 BriteCelst", "A32 Squeezebox",
+    "B01 Trumpet81Z", "B02 Full Brass", "B03 FlugelHorn", "B04 ChorusBras", "B05 FrenchHore", "B06 AteckBrass", "B07 SpitBoneBC", "B08 Horns BC",
+    "B09 MelloTenor", "B10 RaspAlto", "B11 Flute", "B12 Pan Floot", "B13 Basson", "B14 Oboe", "B15 Clarinet", "B16 Harmonica",
+    "B17 DoubleBass", "B18 BowCello", "B19 BoxCello", "B20 SoloViolin", "B21 HiString 1", "B22 LowString", "B23 Pizzicato", "B24 Harp",
+    "B25 ReverbStrg", "B26 SynString", "B27 Voices", "B28 HarmoPad", "B29 FanfarTpts", "B30 HiString 2", "B31 PercFlute", "B32 BreathOrgn",
+    "C01 NylonGuit", "C02 Guitar #1", "C03 TwelveStrg", "C04 Funky Pick", "C05 AllThatJaz", "C06 HeavyMetal", "C07 Old Banjo", "C08 Zither",
+    "C09 ElecBass 1", "C10 SqncrBass", "C11 SynFunkBas", "C12 ElecBass 2", "C13 AnalogBass", "C14 Jaco Bass", "C15 LatelyBass", "C16 MonophBass",
+    "C17 StadiumSol", "C18 TrumptSolo", "C19 BCSexyPhon", "C20 Lyrisyn", "C21 WarmSquare", "C22 Sync Lead", "C23 MellowSqar", "C24 Jazz Flute",
+    "C25 HeavyLead", "C26 Java Jive", "C27 Xylophone", "C28 GreatVibes", "C29 Sitar", "C30 Bell Pad", "C31 PlasticHit", "C32 DigiAnnie",
+    "D01 BaadBreath", "D02 VocalNuts", "D03 KrstlChoir", "D04 Metalimba", "D05 WaterGlass", "D06 BowedBell", "D07 >>WOW<<", "D08 Fuzzy Koto",
+    "D09 Spc Midiot", "D10 Gurgle", "D11 Hole in 1", "D12 Birds", "D13 MalibuNite", "D14 Helicopter", "D15 Flight Sim", "D16 Brthbells",
+    "D17 Storm Wind", "D18 Alarm Call", "D19 Recing Car", "D20 Whistling", "D21 Space Talk", "D22 Space Vibe", "D23 Timpani", "D24 FM Hi-Hats",
+    "D25 Bass Drum", "D26 Tube Bells", "D27 Noise Shot", "D28 Snare 1", "D29 Snare 2", "D30 Hand Drum", "D31 Synballs", "D32 Efem Toms",
+    "PF01", "PF02", "PF03", "PF04", "PF05", "PF06", "PF07", "PF08",
+    "PF09", "PF10", "PF11", "PF12", "PF13", "PF14", "PF15", "PF16",
+    "PF17", "PF18", "PF19", "PF20", "PF21", "PF22", "PF23", "PF24"
+  ]
+
+patches:
+  voice:
+    label: Voice
+    size: 116
+    name: { offset: 77, length: 10, charset: ascii }
+    send:
+      - { message: aced_dump, offset: 93, size: 23 }
+      - { message: vced_dump, offset: 0, size: 93 }
+    request: voice_request
+    param_message: vced_change
+    cards:
+      - title: Voice
+        summary: "Algorithm {algorithm} · feedback {feedback} · {transpose}"
+        panels:
+          - title: Algorithm
+            params: [algorithm, feedback, transpose, reverb]
+          - title: LFO
+            params: [lfo.wave, lfo.speed, lfo.delay, lfo.sync]
+          - title: Modulation
+            params: [lfo.pmd, lfo.amd, pms, ams]
+      - title: Operators
+        table: op
+        summary: "Levels {op1.level} · {op2.level} · {op3.level} · {op4.level}"
+      - title: Function
+        summary: "{poly_mono} · bend {bend_range}"
+        panels:
+          - title: Play
+            params: [poly_mono, bend_range, porta.mode, porta.time, sustain_fs, porta_fs]
+          - title: Controllers
+            params: [fc.volume, fc.pitch, fc.amp, mw.pitch, mw.amp]
+          - title: Breath
+            params: [bc.pitch, bc.amp, bc.pitch_bias, bc.eg_bias]
+    quick:
+      - { name: Brightness, hint: "Modulator levels", only: modulators, params: [op1.level, op2.level, op3.level, op4.level] }
+      - { name: Attack, hint: "Op attack rates", params: [op1.eg.ar, op2.eg.ar, op3.eg.ar, op4.eg.ar] }
+      - { name: Decay, hint: "Op decay 1 rates", params: [op1.eg.d1r, op2.eg.d1r, op3.eg.d1r, op4.eg.d1r] }
+      - { name: Release, hint: "Op release rates", params: [op1.eg.rr, op2.eg.rr, op3.eg.rr, op4.eg.rr] }
+      - { name: Detune, hint: "Op detunes", params: [op1.osc.detune, op2.osc.detune, op3.osc.detune, op4.osc.detune] }
+      - { name: Feedback, hint: "Feedback", params: [feedback] }
+      - { name: LFO speed, hint: "LFO speed", params: [lfo.speed] }
+      - { name: Vibrato, hint: "LFO pitch depth", params: [lfo.pmd] }
+    parameters:
+      # VCED 0-51: the operators, OP4 first, 13 bytes each. Their ACED settings sit apart, 5 bytes
+      # each from byte 93 (ACED 0-19), and go by the ACED parameter change.
+      - repeat: { as: op, values: [4, 3, 2, 1], stride: 13 }
+        section: "OP{op}"
+        caption: { row: "Op {op}", title: "Operator {op}", column: Operator }
+        table: [osc.wave, osc.coarse, osc.fine, osc.detune, level]
+        enable: { param: op_enable, bits: [0, 1, 2, 3] }   # OP4 = bit 0
+        parameters:
+          - group: Envelope
+            parameters:
+              - { id: "op{op}.eg.ar",  name: "OP{op} Attack Rate",   label: AR,  offset: 0, range: [0, 31], default: 31 }
+              - { id: "op{op}.eg.d1r", name: "OP{op} Decay 1 Rate",  label: D1R, offset: 1, range: [0, 31], default: 31 }
+              - { id: "op{op}.eg.d1l", name: "OP{op} Decay 1 Level", label: D1L, offset: 4, range: [0, 15], default: 15 }
+              - { id: "op{op}.eg.d2r", name: "OP{op} Decay 2 Rate",  label: D2R, offset: 2, range: [0, 31] }
+              - { id: "op{op}.eg.rr",  name: "OP{op} Release Rate",  label: RR,  offset: 3, range: [0, 15], default: 15 }
+              - { id: "op{op}.eg.shift", name: "OP{op} EG Shift",    label: EG shift, offset: 97, stride: 5, param: 4, message: aced_change, range: [0, 3], enum: eg_shift }
+          - group: Frequency
+            parameters:
+              - { id: "op{op}.osc.mode",  name: "OP{op} Fixed Frequency", label: Mode, offset: 93, stride: 5, param: 0, message: aced_change, range: [0, 1], enum: osc_mode }
+              - { id: "op{op}.osc.range", name: "OP{op} Fixed Range",  label: Fixed range, offset: 94, stride: 5, param: 1, message: aced_change, range: [0, 7], enum: fix_range }
+              - { id: "op{op}.osc.coarse", name: "OP{op} Coarse Frequency", label: Coarse, offset: 11, range: [0, 63], default: 4, display: "tx81z_ratio(osc.mode, value, osc.fine, value)" }
+              - { id: "op{op}.osc.fine",  name: "OP{op} Fine Frequency", label: Fine, offset: 95, stride: 5, param: 2, message: aced_change, range: [0, 15], display: "tx81z_ratio(osc.mode, osc.coarse, value, value)" }
+              - { id: "op{op}.osc.detune", name: "OP{op} Detune",      label: Detune, offset: 12, range: [0, 6], default: 3, display: "signed(value - 3)" }
+              - { id: "op{op}.osc.wave",  name: "OP{op} Wave",         label: Wave, offset: 96, stride: 5, param: 3, message: aced_change, range: [0, 7], enum: osc_wave }
+          - group: Scaling
+            parameters:
+              - { id: "op{op}.level_scaling", name: "OP{op} Level Scaling", label: Level scaling, offset: 5, range: [0, 99] }
+              - { id: "op{op}.rate_scaling",  name: "OP{op} Rate Scaling",  label: Rate scaling,  offset: 6, range: [0, 3] }
+          - group: Sensitivity
+            parameters:
+              - { id: "op{op}.ame", name: "OP{op} Amp Mod Enable", label: Amp mod, offset: 8, range: [0, 1], enum: on_off }
+              - { id: "op{op}.ebs", name: "OP{op} EG Bias Sens",   label: EG bias, offset: 7, range: [0, 7] }
+              - { id: "op{op}.kvs", name: "OP{op} Velocity Sens",  label: Velocity, offset: 9, range: [0, 7] }
+          - group: Level
+            parameters:
+              - { id: "op{op}.level", name: "OP{op} Output Level", label: Output level, offset: 10, range: [0, 99], default: "if({op} == 1, 90, 0)", widget: slider }
+
+      - section: Global
+        parameters:
+          - group: Voice
+            parameters:
+              - { id: algorithm, name: Algorithm, offset: 52, range: [0, 7], display: "value + 1", widget: algorithm }
+              - { id: feedback,  name: Feedback,  offset: 53, range: [0, 7] }
+              - { id: transpose, name: Transpose, label: Middle C, offset: 62, range: [0, 48], default: 24, display: "note(value + 36)" }  # 24 = C3
+              - { id: reverb,    name: Reverb Rate, label: Reverb, offset: 113, param: 20, message: aced_change, range: [0, 7], enum: reverb }
+          - group: LFO
+            parameters:
+              - { id: lfo.speed, name: LFO Speed, label: Speed, offset: 54, range: [0, 99], default: 35 }
+              - { id: lfo.delay, name: LFO Delay, label: Delay, offset: 55, range: [0, 99] }
+              - { id: lfo.sync,  name: LFO Sync,  label: Sync,  offset: 58, range: [0, 1], enum: on_off }
+              - { id: lfo.wave,  name: LFO Wave,  label: Wave,  offset: 59, range: [0, 3], default: 2, enum: lfo_wave }
+          - group: Modulation
+            parameters:
+              - { id: lfo.pmd, name: Pitch Mod Depth, label: Pitch depth, offset: 56, range: [0, 99] }
+              - { id: lfo.amd, name: Amp Mod Depth,   label: Amp depth,   offset: 57, range: [0, 99] }
+              - { id: pms,     name: Pitch Mod Sens,  label: Pitch sens,  offset: 60, range: [0, 7], default: 6 }
+              - { id: ams,     name: Amp Mod Sens,    label: Amp sens,    offset: 61, range: [0, 3] }
+          - { id: op_enable, name: Operator On/Off, param: 93, range: [0, 15], automatable: false, stored: false }
+
+      - section: Function
+        parameters:
+          - group: Play
+            parameters:
+              - { id: poly_mono,  name: Poly/Mono,         label: Poly/Mono,  offset: 63, range: [0, 1], enum: poly_mono }
+              - { id: bend_range, name: Pitch Bend Range,  label: Bend range, offset: 64, range: [0, 12], default: 4 }
+              - { id: porta.mode, name: Portamento Mode,   label: Porta mode, offset: 65, range: [0, 1], enum: porta_mode }
+              - { id: porta.time, name: Portamento Time,   label: Porta time, offset: 66, range: [0, 99] }
+              - { id: sustain_fs, name: Sustain Footswitch,    label: Sustain,    offset: 68, range: [0, 1], enum: on_off }
+              - { id: porta_fs,   name: Portamento Footswitch, label: Portamento, offset: 69, range: [0, 1], enum: on_off }
+          - group: Controllers
+            parameters:
+              - { id: fc.volume, name: FC Volume,       label: FC volume, offset: 67, range: [0, 99], default: 40 }
+              - { id: fc.pitch,  name: FC Pitch,        label: FC pitch,  offset: 114, param: 21, message: aced_change, range: [0, 99] }
+              - { id: fc.amp,    name: FC Amplitude,    label: FC amplitude, offset: 115, param: 22, message: aced_change, range: [0, 99] }
+              - { id: mw.pitch,  name: MW Pitch,        label: MW pitch,  offset: 71, range: [0, 99], default: 50 }
+              - { id: mw.amp,    name: MW Amplitude,    label: MW amplitude, offset: 72, range: [0, 99] }
+          - group: Breath
+            parameters:
+              - { id: bc.pitch,      name: BC Pitch,      label: BC pitch,     offset: 73, range: [0, 99] }
+              - { id: bc.amp,        name: BC Amplitude,  label: BC amplitude, offset: 74, range: [0, 99] }
+              - { id: bc.pitch_bias, name: BC Pitch Bias, label: BC pitch bias, offset: 75, range: [0, 99], default: 50, display: "signed(value - 50)" }
+              - { id: bc.eg_bias,    name: BC EG Bias,    label: BC EG bias,   offset: 76, range: [0, 99] }
+
+  performance:
+    label: Performance
+    size: 110
+    name: { offset: 100, length: 10, charset: ascii }
+    send: pced_dump
+    request: pced_request
+    param_message: pced_change
+    cards:
+      - title: Instruments
+        grid: inst
+        panels:
+          - { title: Voice, params: [voice, max_notes, rx_channel, volume, out_assign] }
+          - { title: Range, params: [low_limit, high_limit, note_shift, detune] }
+          - { title: Modulation, params: [lfo_select, micro_tune] }
+      - title: Performance
+        summary: "{assign_mode} \u00b7 effect {effect}"
+        panels:
+          - title: Play
+            params: [assign_mode, effect]
+          - title: Micro tuning
+            params: [micro_table, micro_key]
+    parameters:
+      - repeat: { as: inst, count: 8, stride: 12 }
+        section: "Instrument {inst}"
+        caption: { row: "Inst {inst}", title: "Instrument {inst}", column: Instrument }
+        parameters:
+          - group: Voice
+            parameters:
+              - { id: "inst{inst}.voice",      name: "Inst {inst} Voice",       label: Voice,      offset: 1, word: be14, range: [0, 159], enum: voices, widget: menu, message: pced_voice }
+              - { id: "inst{inst}.max_notes",  name: "Inst {inst} Max Notes",   label: Max notes,  offset: 0, range: [0, 8] }
+              - { id: "inst{inst}.rx_channel", name: "Inst {inst} Receive Channel", label: Receive channel, offset: 3, range: [0, 16], enum: rx_channel }
+              - { id: "inst{inst}.volume",     name: "Inst {inst} Volume",      label: Volume,     offset: 8, range: [0, 99] }
+              - { id: "inst{inst}.out_assign", name: "Inst {inst} Output",      label: Output,     offset: 9, range: [0, 3], enum: out_assign }
+          - group: Range
+            parameters:
+              - { id: "inst{inst}.low_limit",  name: "Inst {inst} Low Limit",   label: Low limit,  offset: 4, range: [0, 127], display: "note(value)" }
+              - { id: "inst{inst}.high_limit", name: "Inst {inst} High Limit",  label: High limit, offset: 5, range: [0, 127], display: "note(value)" }
+              - { id: "inst{inst}.note_shift", name: "Inst {inst} Note Shift",  label: Note shift, offset: 7, range: [0, 48], display: "signed(value - 24)" }
+              - { id: "inst{inst}.detune",     name: "Inst {inst} Detune",      label: Detune,     offset: 6, range: [0, 14], display: "signed(value - 7)" }
+          - group: Modulation
+            parameters:
+              - { id: "inst{inst}.lfo_select", name: "Inst {inst} LFO Select",  label: LFO,        offset: 10, range: [0, 3], enum: lfo_select }
+              - { id: "inst{inst}.micro_tune", name: "Inst {inst} Micro Tune",  label: Micro tune, offset: 11, range: [0, 1], enum: on_off }
+      - section: Performance
+        parameters:
+          - { id: assign_mode, name: Assign Mode,      label: Assign mode, offset: 97, range: [0, 1], enum: assign_mode }
+          - { id: effect,      name: Effect Select,    label: Effect,      offset: 98, range: [0, 3], enum: effect }
+          - { id: micro_table, name: Micro Tune Table, label: Table,       offset: 96, range: [0, 12], enum: micro_table }
+          - { id: micro_key,   name: Micro Tune Key,   label: Key,         offset: 99, range: [0, 11], enum: key }
+
+  system:
+    label: System Setup
+    size: 27
+    name: { offset: 11, length: 16, charset: ascii }
+    send: sys_dump
+    request: sys_request
+    param_message: sys_change
+    recall: false              # the unit's own settings: backed up, never sent on project load
+    cards:
+      - title: System
+        panels:
+          - { title: Tuning, params: [master_tune] }
+          - { title: MIDI, params: [rx_channel, tx_channel, note_filter, exclusive] }
+          - { title: Controllers, params: [pc_mode, cc_mode, pb_mode, aftertouch] }
+          - { title: Memory, params: [protect, combine] }
+    parameters:
+      - section: System
+        parameters:
+          - { id: master_tune, name: Master Tune,       label: Master tune,     offset: 0,  param: 0,  range: [0, 127], default: 64, automatable: false, display: "signed(value - 64)" }
+          - { id: rx_channel,  name: Basic Receive Channel, label: Receive channel, offset: 1, param: 1, range: [0, 16], enum: rx_channel, automatable: false }
+          - { id: tx_channel,  name: Transmit Channel,  label: Transmit channel, offset: 2, param: 2,  range: [0, 15], enum: tx_channel, automatable: false }
+          - { id: pc_mode,     name: Program Change,    label: Program change,  offset: 3,  param: 3,  range: [0, 2],  default: 1, enum: pc_mode, automatable: false }
+          - { id: cc_mode,     name: Control Change,    label: Control change,  offset: 4,  param: 4,  range: [0, 17], default: 1, enum: global_switch, automatable: false }
+          - { id: pb_mode,     name: Pitch Bend,        label: Pitch bend,      offset: 5,  param: 5,  range: [0, 17], default: 1, enum: global_switch, automatable: false }
+          - { id: note_filter, name: Note On/Off,       label: Notes,           offset: 6,  param: 6,  range: [0, 2],  enum: note_filter, automatable: false }
+          - { id: exclusive,   name: Exclusive,         label: Exclusive,       offset: 7,  param: 7,  range: [0, 1],  default: 1, enum: on_off, automatable: false }
+          - { id: protect,     name: Memory Protect,    label: Memory protect,  offset: 8,  param: 8,  range: [0, 1],  default: 1, enum: on_off, automatable: false }
+          - { id: combine,     name: Combine,           label: Combine,         offset: 9,  param: 9,  range: [0, 1],  default: 1, enum: on_off, automatable: false }
+          - { id: aftertouch,  name: Aftertouch to BC,  label: A. touch to BC,  offset: 10, param: 10, range: [0, 1],  enum: on_off, automatable: false }
+
+  # Where each incoming program change goes (p. 77): I01-D32, or PF01-PF24.
+  program_table:
+    label: Program Change Table
+    size: 256
+    send: pct_dump
+    request: pct_request
+    param_message: pct_change
+    recall: false
+    cards:
+      - title: Program Change Table
+        table: pgm
+    parameters:
+      - repeat: { as: pgm, count: 128, stride: 2 }
+        param_stride: 1
+        table: [target]
+        section: "PGM {pgm}"
+        caption: { row: "PGM {pgm}", title: "Program change {pgm}", column: Program }
+        parameters:
+          - { id: "pgm{pgm}.target", name: "PGM {pgm}", label: Selects, offset: 0, word: be14, param: 0, range: [0, 183], default: "{pgm} - 1", enum: program_targets, widget: menu, automatable: false }
+
+  # The delay, pan and chord effects (pp. 29-31).
+  effects:
+    label: Effects
+    size: 55
+    send: effect_dump
+    request: effect_request
+    recall: false
+    shown_with: performance
+    cards:
+      - title: Delay & Pan
+        panels:
+          - { title: Delay, params: [delay.time, delay.shift, delay.feedback, delay.level] }
+          - { title: Pan, params: [pan.source, pan.direction, pan.range] }
+      - { title: Chords, table: key }
+    parameters:
+      - section: Delay
+        parameters:
+          - { id: delay.time,     name: Delay Time,     label: Time,      offset: 0, range: [0, 127], default: 19, display: "(value + 1) * 0.01", automatable: false }
+          - { id: delay.shift,    name: Delay Pitch Shift, label: Pitch shift, offset: 1, range: [0, 48], default: 24, display: "signed(value - 24)", automatable: false }
+          - { id: delay.feedback, name: Delay Feedback, label: Feedback,  offset: 2, range: [0, 7], automatable: false }
+          - { id: delay.level,    name: Delay Level,    label: Level,     offset: 3, range: [0, 99], automatable: false }
+      - section: Pan
+        parameters:
+          - { id: pan.source,     name: Pan Select,     label: Select,    offset: 4, range: [0, 2], enum: pan_source, automatable: false }
+          - { id: pan.direction,  name: Pan Direction,  label: Direction, offset: 5, range: [0, 1], enum: pan_direction, automatable: false }
+          - { id: pan.range,      name: Pan Range,      label: Range,     offset: 6, range: [0, 99], automatable: false }
+      - repeat: { as: key, from: 0, count: 12, base: 7, stride: 4 }
+        section: "Chord {key_name(key)}"
+        caption: { row: "{key_name(key)}", title: "Chord on {key_name(key)}", column: Key }
+        table: [note1, note2, note3, note4]
+        parameters:
+          - { id: "chord{key}.note1", name: "Chord {key_name(key)} Note 1", label: Note 1, offset: 0, range: [0, 49], default: 24, enum: chord_note, automatable: false }
+          - { id: "chord{key}.note2", name: "Chord {key_name(key)} Note 2", label: Note 2, offset: 1, range: [0, 49], default: 49, enum: chord_note, automatable: false }
+          - { id: "chord{key}.note3", name: "Chord {key_name(key)} Note 3", label: Note 3, offset: 2, range: [0, 49], default: 49, enum: chord_note, automatable: false }
+          - { id: "chord{key}.note4", name: "Chord {key_name(key)} Note 4", label: Note 4, offset: 3, range: [0, 49], default: 49, enum: chord_note, automatable: false }
+
+  # The user octave (p. 31): edited as C3-B3, repeated up and down the keyboard.
+  micro_octave:
+    label: Micro Tune Octave
+    size: 24
+    send: mto_dump
+    request: mto_request
+    param_message: mto_change
+    recall: false
+    cards:
+      - { title: Octave, table: key }
+    parameters:
+      - repeat: { as: key, from: 60, count: 12, stride: 2 }
+        param_stride: 1
+        section: "{note(key)}"
+        table: [note, fine]
+        parameters:
+          - { id: "key{key}.note", name: "Octave {note(key)} Note", label: Note, offset: 0, param: 0, range: [13, 108], default: "{key}", display: "note(value)", automatable: false }
+          - { id: "key{key}.fine", name: "Octave {note(key)} Fine", label: Fine, offset: 1, param: 0, range: [0, 63], display: "signed(if(value <= 32, value, value - 64))", automatable: false }
+
+  # The full keyboard (p. 31): every MIDI note its own tuning.
+  micro_full:
+    label: Micro Tune Full Keyboard
+    size: 256
+    send: mtf_dump
+    request: mtf_request
+    param_message: mtf_change
+    recall: false
+    cards:
+      - { title: Full keyboard, table: key }
+    parameters:
+      - repeat: { as: key, from: 0, count: 128, stride: 2 }
+        param_stride: 1
+        section: "{note(key)}"
+        table: [note, fine]
+        parameters:
+          - { id: "key{key}.note", name: "Key {key} Note", label: Note, offset: 0, param: 0, range: [13, 108], default: "if({key} < 13, 13, if({key} > 108, 108, {key}))", display: "note(value)", automatable: false }
+          - { id: "key{key}.fine", name: "Key {key} Fine", label: Fine, offset: 1, param: 0, range: [0, 63], display: "signed(if(value <= 32, value, value - 64))", automatable: false }
+
+encodings:
+  # 32 Voice bulk data (VMEM, pp. 74-75): 128 bytes a voice. The operators are stored OP4, OP2, OP3,
+  # OP1 (VCED has OP4, OP3, OP2, OP1), their ACED settings in that order from byte 73. Bytes 67-72 are
+  # the DX21's pitch EG (VCED 87-92), and 84-127 aren't described.
+  vmem:
+    size: 128
+    map:
+      # OP4
+      - { dst: 0, copy: { src: 0, length: 6 } }                                  # AR, D1R, D2R, RR, D1L, LS
+      - { dst: 6, fields: [ { src: 8, width: 1, shift: 6 }, { src: 7, width: 3, shift: 3 }, { src: 9, width: 3, shift: 0 } ] }  # AME, EBS, KVS
+      - { dst: 7, copy: { src: 10, length: 1 } }                                 # output level
+      - { dst: 8, fields: [ { src: 11, width: 6, shift: 0 } ] }                   # coarse frequency
+      - { dst: 9, fields: [ { src: 6, width: 2, shift: 3 }, { src: 12, width: 3, shift: 0 } ] }  # RS, detune
+      - { dst: 73, fields: [ { src: 97, width: 2, shift: 4 }, { src: 93, width: 1, shift: 3 }, { src: 94, width: 3, shift: 0 } ] }  # EG shift, fixed, fixed range
+      - { dst: 74, fields: [ { src: 96, width: 3, shift: 4 }, { src: 95, width: 4, shift: 0 } ] }  # wave, fine
+      # OP2
+      - { dst: 10, copy: { src: 26, length: 6 } }                                  # AR, D1R, D2R, RR, D1L, LS
+      - { dst: 16, fields: [ { src: 34, width: 1, shift: 6 }, { src: 33, width: 3, shift: 3 }, { src: 35, width: 3, shift: 0 } ] }  # AME, EBS, KVS
+      - { dst: 17, copy: { src: 36, length: 1 } }                                 # output level
+      - { dst: 18, fields: [ { src: 37, width: 6, shift: 0 } ] }                   # coarse frequency
+      - { dst: 19, fields: [ { src: 32, width: 2, shift: 3 }, { src: 38, width: 3, shift: 0 } ] }  # RS, detune
+      - { dst: 75, fields: [ { src: 107, width: 2, shift: 4 }, { src: 103, width: 1, shift: 3 }, { src: 104, width: 3, shift: 0 } ] }  # EG shift, fixed, fixed range
+      - { dst: 76, fields: [ { src: 106, width: 3, shift: 4 }, { src: 105, width: 4, shift: 0 } ] }  # wave, fine
+      # OP3
+      - { dst: 20, copy: { src: 13, length: 6 } }                                  # AR, D1R, D2R, RR, D1L, LS
+      - { dst: 26, fields: [ { src: 21, width: 1, shift: 6 }, { src: 20, width: 3, shift: 3 }, { src: 22, width: 3, shift: 0 } ] }  # AME, EBS, KVS
+      - { dst: 27, copy: { src: 23, length: 1 } }                                 # output level
+      - { dst: 28, fields: [ { src: 24, width: 6, shift: 0 } ] }                   # coarse frequency
+      - { dst: 29, fields: [ { src: 19, width: 2, shift: 3 }, { src: 25, width: 3, shift: 0 } ] }  # RS, detune
+      - { dst: 77, fields: [ { src: 102, width: 2, shift: 4 }, { src: 98, width: 1, shift: 3 }, { src: 99, width: 3, shift: 0 } ] }  # EG shift, fixed, fixed range
+      - { dst: 78, fields: [ { src: 101, width: 3, shift: 4 }, { src: 100, width: 4, shift: 0 } ] }  # wave, fine
+      # OP1
+      - { dst: 30, copy: { src: 39, length: 6 } }                                  # AR, D1R, D2R, RR, D1L, LS
+      - { dst: 36, fields: [ { src: 47, width: 1, shift: 6 }, { src: 46, width: 3, shift: 3 }, { src: 48, width: 3, shift: 0 } ] }  # AME, EBS, KVS
+      - { dst: 37, copy: { src: 49, length: 1 } }                                 # output level
+      - { dst: 38, fields: [ { src: 50, width: 6, shift: 0 } ] }                   # coarse frequency
+      - { dst: 39, fields: [ { src: 45, width: 2, shift: 3 }, { src: 51, width: 3, shift: 0 } ] }  # RS, detune
+      - { dst: 79, fields: [ { src: 112, width: 2, shift: 4 }, { src: 108, width: 1, shift: 3 }, { src: 109, width: 3, shift: 0 } ] }  # EG shift, fixed, fixed range
+      - { dst: 80, fields: [ { src: 111, width: 3, shift: 4 }, { src: 110, width: 4, shift: 0 } ] }  # wave, fine
+      # Global
+      - { dst: 40, fields: [ { src: 58, width: 1, shift: 6 }, { src: 53, width: 3, shift: 3 }, { src: 52, width: 3, shift: 0 } ] }  # LFO sync, feedback, algorithm
+      - { dst: 41, copy: { src: 54, length: 4 } }                       # LFO speed, delay, PMD, AMD
+      - { dst: 45, fields: [ { src: 60, width: 3, shift: 4 }, { src: 61, width: 2, shift: 2 }, { src: 59, width: 2, shift: 0 } ] }  # PMS, AMS, LFO wave
+      - { dst: 46, fields: [ { src: 62, width: 6, shift: 0 } ] }        # transpose
+      - { dst: 47, fields: [ { src: 64, width: 4, shift: 0 } ] }        # pitch bend range
+      - { dst: 48, fields: [ { src: 70, width: 1, shift: 4 }, { src: 63, width: 1, shift: 3 }, { src: 68, width: 1, shift: 2 }, { src: 69, width: 1, shift: 1 }, { src: 65, width: 1, shift: 0 } ] }  # chorus, mono, sustain, portamento, porta mode
+      - { dst: 49, copy: { src: 66, length: 2 } }                       # portamento time, FC volume
+      - { dst: 51, copy: { src: 71, length: 6 } }                       # MW / BC pitch and amplitude, BC biases
+      - { dst: 57, copy: { src: 77, length: 10 } }                      # name
+      - { dst: 67, copy: { src: 87, length: 6 } }                       # the DX21's pitch EG
+      - { dst: 81, fields: [ { src: 113, width: 3, shift: 0 } ] }       # reverb rate
+      - { dst: 82, copy: { src: 114, length: 2 } }                      # FC pitch, FC amplitude
+
+  # 32 Performance bulk data (PMEM, p. 76): 76 bytes a performance, 8 for each instrument.
+  pmem:
+    size: 76
+    repeat: { as: inst, count: 8, src_stride: 12, dst_stride: 8 }
+    map:
+      - { dst: 0, fields: [ { src: 9, width: 2, shift: 5 }, { src: 1, width: 1, shift: 4 }, { src: 0, width: 4, shift: 0 } ] }  # output, voice MSB, max notes
+      - { dst: 1, copy: { src: 2, length: 1 } }                                                  # voice number (LSB)
+      - { dst: 2, fields: [ { src: 10, width: 2, shift: 5 }, { src: 3, width: 5, shift: 0 } ] }  # LFO select, receive channel
+      - { dst: 3, copy: { src: 4, length: 2 } }                                                  # note limits
+      - { dst: 5, fields: [ { src: 6, width: 4, shift: 0 } ] }                                   # detune
+      - { dst: 6, fields: [ { src: 11, width: 1, shift: 6 }, { src: 7, width: 6, shift: 0 } ] }  # micro tune on, note shift
+      - { dst: 7, copy: { src: 8, length: 1 } }                                                  # volume
+    global_map:
+      - { dst: 64, fields: [ { src: 96, width: 4, shift: 0 } ] }                                 # micro tune table
+      - { dst: 65, fields: [ { src: 99, width: 4, shift: 3 }, { src: 98, width: 2, shift: 1 }, { src: 97, width: 1, shift: 0 } ] }  # key, effect, assign mode
+      - { dst: 66, copy: { src: 100, length: 10 } }                                              # name
+
+banks:
+  internal:
+    label: Internal (32 voices)
+    patch: voice
+    slots: 32
+    slot_names: "I{index + 1}"
+    encoding: vmem
+    dump: bank_dump
+    request: bank_request
+  performances:
+    label: Performances (PF01-PF24, then the 8 initial)
+    patch: performance
+    slots: 32
+    slot_names: "PF{index + 1}"
+    encoding: pmem
+    dump: pmem_dump
+    request: pmem_request
+
+# The 8 algorithms from the TX81Z's chart (value 0 = algorithm 1); operator 4 feeds back on itself.
+algorithms:
+  - { mod: [[4, 3], [3, 2], [2, 1]], carriers: [1], feedback: [4, 4] }           # 1
+  - { mod: [[3, 2], [4, 2], [2, 1]], carriers: [1], feedback: [4, 4] }           # 2
+  - { mod: [[3, 2], [2, 1], [4, 1]], carriers: [1], feedback: [4, 4] }           # 3
+  - { mod: [[4, 3], [3, 1], [2, 1]], carriers: [1], feedback: [4, 4] }           # 4
+  - { mod: [[2, 1], [4, 3]], carriers: [1, 3], feedback: [4, 4] }                # 5
+  - { mod: [[4, 1], [4, 2], [4, 3]], carriers: [1, 2, 3], feedback: [4, 4] }     # 6
+  - { mod: [[4, 3]], carriers: [1, 2, 3], feedback: [4, 4] }                     # 7
+  - { mod: [], carriers: [1, 2, 3, 4], feedback: [4, 4] }                        # 8

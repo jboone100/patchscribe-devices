@@ -1,0 +1,292 @@
+# Yamaha DX7 — device definition (schema v0 draft)
+#
+# From the DX7 Operating Manual (Yamaha, English; DX7E1.pdf from Yamaha's manual library): MIDI DATA
+# FORMAT (pp. 30-32), "Using MIDI" (pp. 21-22) and the LFO waves (p. 13). Written without a unit:
+# nothing here has been checked against a DX7. Its voice is the TX7's (the same 155-byte VCED and
+# 128-byte VMEM), so the parameters, the bank's packing and the algorithm chart are the TX7
+# definition's, which is checked against a TX7's captures; what differs is how the DX7 talks MIDI.
+#
+# From the manual, and how it's handled here:
+#   - The DX7 answers no dump requests (Reception Data lists bulk data, parameter changes and the
+#     DX1 performance only). Receive waits for a dump sent from the panel: FUNCTION, then 8 until
+#     "SYS INFO AVAIL"; then INTERNAL and a voice's number sends that voice, or 8 again ("MIDI
+#     TRANSMIT ?") and YES sends all 32 (p. 22).
+#   - It always transmits on channel 1 ("the transmit channel number of the DX7 is 1", p. 22), and
+#     receives on its MIDI CH. Received dumps aren't matched to the device id, so they're read
+#     whatever it is; the device id is the channel it receives on.
+#   - It receives voices and parameter changes only with SYS INFO AVAIL and INTERNAL MEMORY PROTECT
+#     off (pp. 22, 32). A single voice goes to its edit buffer ("INTERNAL VOICE", the name's first
+#     character flashing); a 32-voice dump replaces the internal memory.
+#   - The function settings (g = 2, parameters 64-77, p. 31: poly/mono, pitch bend, portamento and
+#     the controllers' ranges and assigns) are the instrument's, not the voice's, and there's no dump
+#     of them. They're kept with the project as a record of their own and sent on load a parameter
+#     change each (`send: parameters`), but can't be received or checked. They start as the Brass 1
+#     data list's (p. 28): Poly, bend range 7 and step 0, portamento Follow, glissando off, time 0,
+#     the mod wheel 60 on pitch, the foot and breath controllers 99 and the aftertouch 60, assigned
+#     to nothing.
+#   - Read from the manual, to check on a unit: poly/mono 0 = Poly (p. 31 gives 0~1 only), the
+#     portamento mode 0 = Retain, 1 = Follow, and an assign's bits b0 = pitch, b1 = amplitude,
+#     b2 = EG bias (the panel's order), as on the TX7.
+#   - The table prints LFO WAVE 0~4, but the LFO page lists "six waveforms" (p. 13): 0-5, as on the TX7.
+#   - New voices start as the app's own init voice (core/src/dx7.cpp, the DX7's VOICE INIT, p. 7,
+#     whose values the manual doesn't list): operator 1 at 99, the others at 0, rates 99, levels
+#     99/99/99/0, break point C3, ratio 1.00, the pitch EG at 50, LFO speed 35, transpose C3.
+#   - Operator on/off (parameter 155) is a parameter change only, D5 = OP1 to D0 = OP6 (p. 31).
+schema: patchscribe/device/v0
+id: yamaha.dx7
+manufacturer: Yamaha
+model: DX7
+family: [TX7, TX216, TX816]   # the same voice format
+status: experimental
+authors: [ "Jeff Boone" ]
+docs: [ "Yamaha DX7 Operating Manual: MIDI DATA FORMAT, pp. 30-32" ]
+
+midi:
+  middle_c_octave: 3              # Yamaha numbering: middle C (MIDI 60) is C3
+  # No requests: the DX7 sends its data from the panel.
+  dumps_from_panel: "On the DX7, press FUNCTION, then 8 until the display reads SYS INFO AVAIL (MIDI CH 1). Then {dump}."
+  device_id:
+    name: MIDI Channel
+    default: 0
+    range: [0, 15]
+    display: "value + 1"
+  timing:
+    bytes_per_second: 3125
+    gap_after_message_ms: 1
+    gap_after_bulk_ms: 120
+
+editor: cards
+
+messages:
+  voice_dump: "F0 43 0{dev} 00 01 1B {data} {checksum:yamaha(data)} F7"    # 1 voice (f = 0, 155 bytes)
+  bank_dump:  "F0 43 0{dev} 09 20 00 {data} {checksum:yamaha(data)} F7"    # 32 voices (f = 9, 4096 bytes)
+  param_change:
+    template: "F0 43 1{dev} {param_hi} {param_lo} {value} F7"
+    param_split: { lo_bits: 7, hi_mask: 0x03 }   # group 0 (voice): 0 g g g g g p p
+  function_change: "F0 43 1{dev} 08 {param_lo} {value} F7"   # group 2 (DX7 function): parameters 64-77
+
+enums:
+  curve: [ "-Lin", "-Exp", "+Exp", "+Lin" ]
+  osc_mode: [ "Ratio", "Fixed" ]
+  lfo_wave: [ "Triangle", "Saw down", "Saw up", "Square", "Sine", "S/hold" ]
+  on_off: [ "Off", "On" ]
+  poly_mono: [ "Poly", "Mono" ]
+  porta_mode: [ "Retain", "Follow" ]          # sustain-key pitch retain / follow
+  porta_gliss: [ "Off", "On" ]                # glissando
+  effect_assign: [ "Off", "Pitch", "Amp", "Pitch, Amp", "EG bias", "Pitch, EG", "Amp, EG", "Pitch, Amp, EG" ]  # b0 pitch, b1 amplitude, b2 EG bias
+
+patches:
+  voice:
+    label: Voice
+    size: 155
+    name: { offset: 145, length: 10, charset: ascii }
+    send: voice_dump
+    panel_dump: "press INTERNAL and the voice's number"
+    param_message: param_change
+    cards:
+      - title: Voice
+        summary: "Algorithm {algorithm} \u00b7 feedback {feedback} \u00b7 {transpose}"
+        panels:
+          - title: Algorithm
+            params: [algorithm, feedback, transpose, osc_key_sync]
+          - title: LFO
+            params: [lfo.wave, lfo.speed, lfo.delay, lfo.key_sync]
+          - title: Modulation
+            params: [lfo.pmd, lfo.amd, pms]
+      - title: Operators
+        table: op
+        summary: "Levels {op1.level} \u00b7 {op2.level} \u00b7 {op3.level} \u00b7 {op4.level} \u00b7 {op5.level} \u00b7 {op6.level}"
+      - title: Pitch EG
+        summary: "Levels {peg.level1} \u00b7 {peg.level2} \u00b7 {peg.level3} \u00b7 {peg.level4}"
+        panels:
+          - title: Pitch envelope
+            envelope: { shape: dx7, rates: [peg.rate1, peg.rate2, peg.rate3, peg.rate4], levels: [peg.level1, peg.level2, peg.level3, peg.level4] }
+            columns: 2
+            params: [peg.rate1, peg.level1, peg.rate2, peg.level2, peg.rate3, peg.level3, peg.rate4, peg.level4]
+    # Brightness: the output levels of the operators the algorithm makes modulators (it follows the
+    # algorithm). Then every operator's EG rates together (a higher rate is faster), detunes, the LFO.
+    quick:
+      - { name: Brightness, hint: "Modulator levels", only: modulators, params: [op1.level, op2.level, op3.level, op4.level, op5.level, op6.level] }
+      - { name: Attack, hint: "Op EG rate 1", params: [op1.eg.rate1, op2.eg.rate1, op3.eg.rate1, op4.eg.rate1, op5.eg.rate1, op6.eg.rate1] }
+      - { name: Decay, hint: "Op EG rate 2", params: [op1.eg.rate2, op2.eg.rate2, op3.eg.rate2, op4.eg.rate2, op5.eg.rate2, op6.eg.rate2] }
+      - { name: Release, hint: "Op EG rate 4", params: [op1.eg.rate4, op2.eg.rate4, op3.eg.rate4, op4.eg.rate4, op5.eg.rate4, op6.eg.rate4] }
+      - { name: Detune, hint: "Op detunes", params: [op1.osc.detune, op2.osc.detune, op3.osc.detune, op4.osc.detune, op5.osc.detune, op6.osc.detune] }
+      - { name: Feedback, hint: "Feedback", params: [feedback] }
+      - { name: LFO speed, hint: "LFO speed", params: [lfo.speed] }
+      - { name: Vibrato, hint: "LFO pitch depth", params: [lfo.pmd] }
+    parameters:
+      - repeat: { as: op, values: [6, 5, 4, 3, 2, 1], stride: 21 }
+        section: "OP{op}"
+        caption: { row: "Op {op}", title: "Operator {op}", column: Operator }
+        table: [osc.coarse, osc.detune, level, envelope]
+        enable: { param: op_enable, bits: [0, 1, 2, 3, 4, 5] }   # bit 5 = OP1
+        envelope: { shape: dx7, rates: [eg.rate1, eg.rate2, eg.rate3, eg.rate4], levels: [eg.level1, eg.level2, eg.level3, eg.level4] }
+        parameters:
+          - group: Envelope
+            parameters:
+              - { id: "op{op}.eg.rate1",  name: "OP{op} EG Rate 1",  label: R1, offset: 0,  range: [0, 99], default: 99 }
+              - { id: "op{op}.eg.rate2",  name: "OP{op} EG Rate 2",  label: R2, offset: 1,  range: [0, 99], default: 99 }
+              - { id: "op{op}.eg.rate3",  name: "OP{op} EG Rate 3",  label: R3, offset: 2,  range: [0, 99], default: 99 }
+              - { id: "op{op}.eg.rate4",  name: "OP{op} EG Rate 4",  label: R4, offset: 3,  range: [0, 99], default: 99 }
+              - { id: "op{op}.eg.level1", name: "OP{op} EG Level 1", label: L1, offset: 4,  range: [0, 99], default: 99 }
+              - { id: "op{op}.eg.level2", name: "OP{op} EG Level 2", label: L2, offset: 5,  range: [0, 99], default: 99 }
+              - { id: "op{op}.eg.level3", name: "OP{op} EG Level 3", label: L3, offset: 6,  range: [0, 99], default: 99 }
+              - { id: "op{op}.eg.level4", name: "OP{op} EG Level 4", label: L4, offset: 7,  range: [0, 99] }
+          - group: Frequency
+            parameters:
+              - { id: "op{op}.osc.mode",  name: "OP{op} Osc Mode",      label: Mode,  offset: 17, range: [0, 1], enum: osc_mode }
+              # Fixed mode: coarse picks a range (only its low 2 bits count), fine the frequency in it.
+              - { id: "op{op}.osc.coarse", name: "OP{op} Freq Coarse",  label: { by: osc.mode, values: [Ratio, Frequency] }, offset: 18, range: [0, 31], default: 1, display: "dx7_frequency(osc.mode, value, osc.fine)",
+                  menu: { by: osc.mode, when: 1, names: ["1 \u2013 9.77 Hz", "10 \u2013 97.7 Hz", "100 \u2013 977 Hz", "1000 \u2013 9772 Hz"] } }
+              - { id: "op{op}.osc.fine",  name: "OP{op} Freq Fine",     label: Fine,  offset: 19, range: [0, 99] }
+              - { id: "op{op}.osc.detune", name: "OP{op} Detune",       label: Detune, offset: 20, range: [0, 14], default: 7, display: "signed(value - 7)" }
+          - group: Keyboard scaling
+            parameters:
+              - { id: "op{op}.kls.break", name: "OP{op} Break Point", label: Break point, offset: 8, range: [0, 99], default: 39, display: "note(value + 21)" }  # 0 = A-1, 39 = C3 (Yamaha octave numbering, C3 = 60)
+              - { id: "op{op}.rate_scaling", name: "OP{op} Rate Scaling", label: Rate scaling, offset: 13, range: [0, 7] }
+              - { id: "op{op}.kls.ldepth", name: "OP{op} Left Depth",  label: Left depth,  offset: 9,  range: [0, 99] }
+              - { id: "op{op}.kls.rdepth", name: "OP{op} Right Depth", label: Right depth, offset: 10, range: [0, 99] }
+              - { id: "op{op}.kls.lcurve", name: "OP{op} Left Curve",  label: Left curve,  offset: 11, range: [0, 3], enum: curve }
+              - { id: "op{op}.kls.rcurve", name: "OP{op} Right Curve", label: Right curve, offset: 12, range: [0, 3], enum: curve }
+          - group: Sensitivity
+            parameters:
+              - { id: "op{op}.ams",       name: "OP{op} Amp Mod Sens",  label: Amp mod,  offset: 14, range: [0, 3] }
+              - { id: "op{op}.kvs",       name: "OP{op} Velocity Sens", label: Velocity, offset: 15, range: [0, 7] }
+          - group: Level
+            parameters:
+              - { id: "op{op}.level",     name: "OP{op} Output Level",  label: Output level, offset: 16, range: [0, 99], default: "if({op} == 1, 99, 0)", widget: slider }
+
+      - section: Pitch EG
+        envelope: { shape: dx7, rates: [peg.rate1, peg.rate2, peg.rate3, peg.rate4], levels: [peg.level1, peg.level2, peg.level3, peg.level4] }
+        parameters:
+          - { id: peg.rate1,  name: "Pitch EG Rate 1",  label: R1, offset: 126, range: [0, 99], default: 99 }
+          - { id: peg.rate2,  name: "Pitch EG Rate 2",  label: R2, offset: 127, range: [0, 99], default: 99 }
+          - { id: peg.rate3,  name: "Pitch EG Rate 3",  label: R3, offset: 128, range: [0, 99], default: 99 }
+          - { id: peg.rate4,  name: "Pitch EG Rate 4",  label: R4, offset: 129, range: [0, 99], default: 99 }
+          - { id: peg.level1, name: "Pitch EG Level 1", label: L1, offset: 130, range: [0, 99], default: 50 }
+          - { id: peg.level2, name: "Pitch EG Level 2", label: L2, offset: 131, range: [0, 99], default: 50 }
+          - { id: peg.level3, name: "Pitch EG Level 3", label: L3, offset: 132, range: [0, 99], default: 50 }
+          - { id: peg.level4, name: "Pitch EG Level 4", label: L4, offset: 133, range: [0, 99], default: 50 }
+
+      - section: Global
+        parameters:
+          - { id: algorithm,     name: Algorithm,       offset: 134, range: [0, 31], display: "value + 1", widget: algorithm }
+          - group: Voice
+            parameters:
+              - { id: feedback,      name: Feedback,        offset: 135, range: [0, 7] }
+              - { id: transpose,     name: Transpose,       offset: 144, range: [0, 48], default: 24, display: "note(value + 36)" }  # 24 = C3
+              - { id: osc_key_sync,  name: Osc Key Sync,    label: Osc sync, offset: 136, range: [0, 1], default: 1, enum: on_off }
+          - group: LFO
+            parameters:
+              - { id: lfo.speed,     name: LFO Speed,       label: Speed, offset: 137, range: [0, 99], default: 35 }
+              - { id: lfo.delay,     name: LFO Delay,       label: Delay, offset: 138, range: [0, 99] }
+              - { id: lfo.wave,      name: LFO Wave,        label: Wave,  offset: 142, range: [0, 5], enum: lfo_wave }
+              - { id: lfo.key_sync,  name: LFO Key Sync,    label: Key sync, offset: 141, range: [0, 1], default: 1, enum: on_off }
+          - group: Modulation
+            parameters:
+              - { id: lfo.pmd,       name: LFO Pitch Mod Depth, label: Pitch depth, offset: 139, range: [0, 99] }
+              - { id: lfo.amd,       name: LFO Amp Mod Depth,   label: Amp depth,   offset: 140, range: [0, 99] }
+              - { id: pms,           name: Pitch Mod Sens,  label: Pitch sens, offset: 143, range: [0, 7], default: 3 }
+          # 155 = operator on/off (p. 31: D5 = OP1 ... D0 = OP6): a parameter change, not part of the dump.
+          - { id: op_enable,     name: Operator On/Off, param: 155, range: [0, 63], automatable: false, stored: false }
+
+  # The DX7's function settings (p. 31, g = 2): the instrument's, with no dump, so kept with the
+  # project and sent on load as parameter changes; never received or checked. The image is only
+  # PatchScribe's: byte n is parameter 64 + n.
+  function:
+    label: Function
+    size: 14
+    send: parameters
+    param_message: function_change
+    cards:
+      - title: Function
+        summary: "{poly_mono} \u00b7 bend {bend.range}"
+        panels:
+          - { title: Play mode, params: [poly_mono, bend.range, bend.step] }
+          - { title: Portamento, params: [porta.mode, porta.gliss, porta.time] }
+          - { title: Mod wheel, params: [mw.range, mw.assign] }
+          - { title: Foot controller, params: [fc.range, fc.assign] }
+          - { title: Breath controller, params: [bc.range, bc.assign] }
+          - { title: Aftertouch, params: [at.range, at.assign] }
+    parameters:
+      - { id: poly_mono,   name: "Poly/Mono",           label: Poly/Mono,   offset: 0,  param: 64, range: [0, 1],  enum: poly_mono }
+      - { id: bend.range,  name: "Pitch Bend Range",    label: Bend range,  offset: 1,  param: 65, range: [0, 12], default: 7 }
+      - { id: bend.step,   name: "Pitch Bend Step",     label: Bend step,   offset: 2,  param: 66, range: [0, 12] }
+      - { id: porta.mode,  name: "Portamento Mode",     label: Mode,        offset: 3,  param: 67, range: [0, 1],  default: 1, enum: porta_mode }
+      - { id: porta.gliss, name: "Glissando",           label: Glissando,   offset: 4,  param: 68, range: [0, 1],  enum: porta_gliss, widget: switch }
+      - { id: porta.time,  name: "Portamento Time",     label: Time,        offset: 5,  param: 69, range: [0, 99] }
+      - { id: mw.range,    name: "Mod Wheel Range",     label: Range,       offset: 6,  param: 70, range: [0, 99], default: 60 }
+      - { id: mw.assign,   name: "Mod Wheel Assign",    label: Assign,      offset: 7,  param: 71, range: [0, 7],  default: 1, enum: effect_assign, widget: menu }
+      - { id: fc.range,    name: "Foot Ctrl Range",     label: Range,       offset: 8,  param: 72, range: [0, 99], default: 99 }
+      - { id: fc.assign,   name: "Foot Ctrl Assign",    label: Assign,      offset: 9,  param: 73, range: [0, 7],  enum: effect_assign, widget: menu }
+      - { id: bc.range,    name: "Breath Ctrl Range",   label: Range,       offset: 10, param: 74, range: [0, 99], default: 99 }
+      - { id: bc.assign,   name: "Breath Ctrl Assign",  label: Assign,      offset: 11, param: 75, range: [0, 7],  enum: effect_assign, widget: menu }
+      - { id: at.range,    name: "Aftertouch Range",    label: Range,       offset: 12, param: 76, range: [0, 99], default: 60 }
+      - { id: at.assign,   name: "Aftertouch Assign",   label: Assign,      offset: 13, param: 77, range: [0, 7],  enum: effect_assign, widget: menu }
+
+encodings:
+  vmem:
+    size: 128
+    repeat: { as: op, count: 6, src_stride: 21, dst_stride: 17 }
+    map:
+      - { dst: 0,  copy: { src: 0, length: 11 } }                       # EG, break point, depths
+      - { dst: 11, fields: [ { src: 11, width: 2, shift: 0 }, { src: 12, width: 2, shift: 2 } ] }  # curves
+      - { dst: 12, fields: [ { src: 13, width: 3, shift: 0 }, { src: 20, width: 4, shift: 3 } ] }  # rate scaling, detune
+      - { dst: 13, fields: [ { src: 14, width: 2, shift: 0 }, { src: 15, width: 3, shift: 2 } ] }  # AMS, KVS
+      - { dst: 14, copy: { src: 16, length: 1 } }                       # output level
+      - { dst: 15, fields: [ { src: 17, width: 1, shift: 0 }, { src: 18, width: 5, shift: 1 } ] }  # osc mode, coarse
+      - { dst: 16, copy: { src: 19, length: 1 } }                       # fine
+    global_map:
+      - { dst: 102, copy: { src: 126, length: 8 } }                     # pitch EG
+      - { dst: 110, fields: [ { src: 134, width: 5, shift: 0 } ] }      # algorithm
+      - { dst: 111, fields: [ { src: 135, width: 3, shift: 0 }, { src: 136, width: 1, shift: 3 } ] }  # feedback, osc key sync
+      - { dst: 112, copy: { src: 137, length: 4 } }                     # LFO speed, delay, PMD, AMD
+      - { dst: 116, fields: [ { src: 141, width: 1, shift: 0 }, { src: 142, width: 3, shift: 1 }, { src: 143, width: 3, shift: 4 } ] }
+      - { dst: 117, copy: { src: 144, length: 1 } }                     # transpose
+      - { dst: 118, copy: { src: 145, length: 10 } }                    # name
+
+banks:
+  internal:
+    label: Internal (32 voices)
+    patch: voice
+    slots: 32
+    slot_names: "{index + 1}"
+    encoding: vmem
+    dump: bank_dump
+    panel_dump: "press 8 again for MIDI TRANSMIT ? and press YES"
+
+# The 32 algorithms from the DX7 algorithm chart, drawn by the algorithm parameter (value 0 = algorithm 1).
+# mod lists [modulator, target]; feedback is [from, to], the same operator for a plain feedback loop.
+algorithms:
+  - { mod: [[2, 1], [6, 5], [5, 4], [4, 3]], carriers: [1, 3], feedback: [6, 6] }   # 1
+  - { mod: [[2, 1], [6, 5], [5, 4], [4, 3]], carriers: [1, 3], feedback: [2, 2] }   # 2
+  - { mod: [[3, 2], [2, 1], [6, 5], [5, 4]], carriers: [1, 4], feedback: [6, 6] }   # 3
+  - { mod: [[3, 2], [2, 1], [6, 5], [5, 4]], carriers: [1, 4], feedback: [4, 6] }   # 4
+  - { mod: [[2, 1], [4, 3], [6, 5]], carriers: [1, 3, 5], feedback: [6, 6] }   # 5
+  - { mod: [[2, 1], [4, 3], [6, 5]], carriers: [1, 3, 5], feedback: [5, 6] }   # 6
+  - { mod: [[2, 1], [4, 3], [5, 3], [6, 5]], carriers: [1, 3], feedback: [6, 6] }   # 7
+  - { mod: [[2, 1], [4, 3], [5, 3], [6, 5]], carriers: [1, 3], feedback: [4, 4] }   # 8
+  - { mod: [[2, 1], [4, 3], [5, 3], [6, 5]], carriers: [1, 3], feedback: [2, 2] }   # 9
+  - { mod: [[3, 2], [2, 1], [5, 4], [6, 4]], carriers: [1, 4], feedback: [3, 3] }   # 10
+  - { mod: [[3, 2], [2, 1], [5, 4], [6, 4]], carriers: [1, 4], feedback: [6, 6] }   # 11
+  - { mod: [[2, 1], [4, 3], [5, 3], [6, 3]], carriers: [1, 3], feedback: [2, 2] }   # 12
+  - { mod: [[2, 1], [4, 3], [5, 3], [6, 3]], carriers: [1, 3], feedback: [6, 6] }   # 13
+  - { mod: [[2, 1], [4, 3], [5, 4], [6, 4]], carriers: [1, 3], feedback: [6, 6] }   # 14
+  - { mod: [[2, 1], [4, 3], [5, 4], [6, 4]], carriers: [1, 3], feedback: [2, 2] }   # 15
+  - { mod: [[2, 1], [3, 1], [4, 3], [5, 1], [6, 5]], carriers: [1], feedback: [6, 6] }   # 16
+  - { mod: [[2, 1], [3, 1], [4, 3], [5, 1], [6, 5]], carriers: [1], feedback: [2, 2] }   # 17
+  - { mod: [[2, 1], [3, 1], [4, 1], [5, 4], [6, 5]], carriers: [1], feedback: [3, 3] }   # 18
+  - { mod: [[3, 2], [2, 1], [6, 4], [6, 5]], carriers: [1, 4, 5], feedback: [6, 6] }   # 19
+  - { mod: [[3, 1], [3, 2], [5, 4], [6, 4]], carriers: [1, 2, 4], feedback: [3, 3] }   # 20
+  - { mod: [[3, 1], [3, 2], [6, 4], [6, 5]], carriers: [1, 2, 4, 5], feedback: [3, 3] }   # 21
+  - { mod: [[2, 1], [6, 3], [6, 4], [6, 5]], carriers: [1, 3, 4, 5], feedback: [6, 6] }   # 22
+  - { mod: [[3, 2], [6, 4], [6, 5]], carriers: [1, 2, 4, 5], feedback: [6, 6] }   # 23
+  - { mod: [[6, 3], [6, 4], [6, 5]], carriers: [1, 2, 3, 4, 5], feedback: [6, 6] }   # 24
+  - { mod: [[6, 4], [6, 5]], carriers: [1, 2, 3, 4, 5], feedback: [6, 6] }   # 25
+  - { mod: [[3, 2], [5, 4], [6, 4]], carriers: [1, 2, 4], feedback: [6, 6] }   # 26
+  - { mod: [[3, 2], [5, 4], [6, 4]], carriers: [1, 2, 4], feedback: [3, 3] }   # 27
+  - { mod: [[2, 1], [5, 4], [4, 3]], carriers: [1, 3, 6], feedback: [5, 5] }   # 28
+  - { mod: [[4, 3], [6, 5]], carriers: [1, 2, 3, 5], feedback: [6, 6] }   # 29
+  - { mod: [[5, 4], [4, 3]], carriers: [1, 2, 3, 6], feedback: [5, 5] }   # 30
+  - { mod: [[6, 5]], carriers: [1, 2, 3, 4, 5], feedback: [6, 6] }   # 31
+  - { mod: [], carriers: [1, 2, 3, 4, 5, 6], feedback: [6, 6] }   # 32

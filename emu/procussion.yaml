@@ -1,0 +1,697 @@
+# E-mu Procussion
+#
+# From the operation manual's MIDI specifications (pp. 107-117: the system exclusive commands, the
+# data formats and the parameter list), checked against captures of a unit with firmware 1.01 and
+# sound set 0 (2026-11-21, captures/procussion/, not committed: all 128 kits, the master settings,
+# the program map, the 11 zone maps and the kit, stack and instrument name lists).
+#
+# What the captures settled:
+#   - The configuration reply: version 0, revision "101", 128 kits, 548 stacks, sound set 0 with
+#     221 instruments, no second sound set.
+#   - A kit dump is 1273 data bytes in the manual's order and sizes (a 2-byte value is 14 bits, the
+#     low 7 first; a 1-byte signed value is 7-bit two's complement), and its checksum is the data's
+#     sum, 7 bits. Every value in all 128 kits is in the manual's range except the zone's stack.
+#   - A zone's stack: 0 is none, 1-8 the kit's custom stacks, then the 548 ROM stacks in the order
+#     of the unit's stack list (9 is its first, Dry Kick 1). The factory kits put kicks on notes
+#     33-36, snares on 38 and hi-hats on 42/44/46 under this numbering. The manual's example
+#     ("S002 Robert") is from another list.
+#   - A layer's instrument: 0 is none, then the 221 of sound set 0 in the order of the instrument list.
+#   - A zone pan of -8 is "=Stack" (p. 53); 2904 of the 3072 zones hold it.
+#   - Master tune reads back as +64 from a parameter value request (14 bits, sign-extended), so it's
+#     stored 0-127 with 64 as 0; the manual gives -64..+63.
+#   - Editing (2026-11-21, kit 126): selecting a kit by its channel's kit select (a master
+#     parameter) on the basic channel makes it the current kit, which parameter value messages
+#     edit. A kit dump request still returns the kit as stored, and selecting another kit discards
+#     the edits. Kit select on another channel doesn't change the current kit. Program changes sent
+#     from this setup had no effect at all, so PatchScribe selects kits by SysEx.
+# Value names: the manual prints the assign modes, switch modes, groups and sources, LFO shapes,
+# MIDI modes and envelope modes in full, without numbers; they're taken in printed order (the
+# factory kits' hi-hat zones bear the assign modes out: 42/44 share Exclusive 1, 65-70 Exclusive 3).
+# Its modulation sources and destinations, footswitch destinations, velocity curves, LFO
+# destinations, submix names and zone maps are incomplete or in no stated order, so those show as
+# numbers until the panel settles them.
+#   - On the unit (2026-11-21, kit 126, restored byte for byte afterwards): a whole kit's 1030
+#     parameter value messages, in runs of 32 at wire speed with 100 ms between runs, all read back
+#     as sent from the edit buffer, and the kit in memory was unchanged; a kit dump to kit 126 read
+#     back identical.
+# Not yet checked: the panel's names for the menus' values beyond what the manual prints.
+
+schema: patchscribe/device/v0
+id: emu.procussion
+manufacturer: E-mu
+model: Procussion
+status: experimental
+authors: [ "Jeff Boone" ]
+docs: [ "Procussion Operation Manual, MIDI Specifications (pp. 107-117)" ]
+editor: cards
+
+midi:
+  device_id:
+    name: Device ID
+    default: 0
+    range: [0, 15]
+  # The master settings, asked for on each device ID (the unit answered on 0).
+  identify: { area: master_settings }
+  timing:
+    bytes_per_second: 3125
+    gap_after_message_ms: 2
+    gap_after_bulk_ms: 100     # p. 109: about 100 ms between kits sent to it
+
+# The kit dump carries the kit's number (low 7 bits first) where a Roland dump carries an address,
+# so a kit is a record of the "address space" with kits 1273 bytes apart and the number scaled by
+# 1273. The master settings and program map are written by messages of their own and sit after the kits.
+addressing:
+  address_bytes: 2
+  address_bits: 7
+  address_order: lsb_first
+  address_scale: 1273
+
+messages:
+  config_request: "F0 18 06 {dev} 0A F7"
+  config: "F0 18 06 {dev} 0B {data} F7"
+  kit_request: "F0 18 06 {dev} 00 {address} F7"
+  data_set: "F0 18 06 {dev} 01 {address} {data} {checksum:sum(data)} F7"
+  param_request: "F0 18 06 {dev} 02 {param_lo} {param_hi} F7"
+  param_value:
+    template: "F0 18 06 {dev} 03 {param_lo} {param_hi} {value_lo} {value_hi} F7"
+    param_split: { lo_bits: 7 }
+    value: { bits: 14, signed: true }
+  master_request: "F0 18 06 {dev} 08 F7"
+  master_dump: "F0 18 06 {dev} 09 {data} F7"
+  program_map_request: "F0 18 06 {dev} 06 F7"
+  program_map_dump: "F0 18 06 {dev} 07 {data} F7"
+  # A channel's kit select (master parameter 64 of channel {param}): the kit it plays, and on the
+  # basic channel the kit the unit edits.
+  kit_select: "F0 18 06 {dev} 03 40 6{param} {slot} 00 F7"
+
+areas:
+  kit_memory:
+    address: 0
+    size: 1273
+    count: 128
+    request: kit_request
+    dump: data_set
+  master_settings:
+    address: 162944            # after the 128 kits (128 * 1273); never on the wire
+    size: 180
+    request: master_request
+    dump: master_dump
+  program_map:
+    address: 164217            # 129 * 1273
+    size: 256
+    request: program_map_request
+    dump: program_map_dump
+
+patches:
+  kit:
+    label: Kit
+    size: 1273
+    # Each PatchScribe instance owns one of the 128 kits (0-63 factory ROM, 64-127 user). Choosing it
+    # selects it on the basic channel, which makes it the kit the unit edits; edits and Send go to
+    # that edit buffer as parameter value messages and never change memory. Store writes a user kit.
+    edit_slot: chosen
+    select: kit_select
+    area: kit_memory
+    send: parameters
+    request: kit_request
+    name: { offset: 0, length: 12, charset: ascii, param: 0, param_encoding: per_character }
+    plays_on: [ "master:basic_channel" ]
+    param_message: param_value
+    cards:
+      - title: Kit
+        summary: "{velocity_curve} · tempo {trigger_tempo}"
+        panels:
+          - { title: Kit, params: [velocity_curve, trigger_tempo] }
+          - { title: Modulation Patch 1, params: [patch1.source, patch1.dest, patch1.amount] }
+          - { title: Modulation Patch 2, params: [patch2.source, patch2.dest, patch2.amount] }
+          - { title: Footswitches, params: [fs1.dest, fs2.dest] }
+      - { title: Zones, table: zone, play: "zone{zone}.low_key", summary: "24 zones · 1: {zone1.stack}" }
+      - title: "Custom 1"
+        summary: "{stack1.layer1.instrument} · {stack1.switch.mode}"
+        panels:
+          - title: "Layer 1"
+            params: [stack1.layer1.instrument, stack1.layer1.volume, stack1.layer1.pan, stack1.layer1.coarse, stack1.layer1.fine]
+            parts:
+              - { caption: Playback, params: [stack1.layer1.reverse, stack1.layer1.delay, stack1.layer1.start] }
+              - { caption: Alternate envelope, params: [stack1.layer1.alt_env, stack1.layer1.alt_env.attack, stack1.layer1.alt_env.hold, stack1.layer1.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack1.layer1.pitch_env, stack1.layer1.pitch_env.decay, stack1.layer1.pitch_env.amount] }
+          - title: "Layer 2"
+            params: [stack1.layer2.instrument, stack1.layer2.volume, stack1.layer2.pan, stack1.layer2.coarse, stack1.layer2.fine]
+            parts:
+              - { caption: Playback, params: [stack1.layer2.reverse, stack1.layer2.delay, stack1.layer2.start] }
+              - { caption: Alternate envelope, params: [stack1.layer2.alt_env, stack1.layer2.alt_env.attack, stack1.layer2.alt_env.hold, stack1.layer2.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack1.layer2.pitch_env, stack1.layer2.pitch_env.decay, stack1.layer2.pitch_env.amount] }
+          - title: "Layer 3"
+            params: [stack1.layer3.instrument, stack1.layer3.volume, stack1.layer3.pan, stack1.layer3.coarse, stack1.layer3.fine]
+            parts:
+              - { caption: Playback, params: [stack1.layer3.reverse, stack1.layer3.delay, stack1.layer3.start] }
+              - { caption: Alternate envelope, params: [stack1.layer3.alt_env, stack1.layer3.alt_env.attack, stack1.layer3.alt_env.hold, stack1.layer3.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack1.layer3.pitch_env, stack1.layer3.pitch_env.decay, stack1.layer3.pitch_env.amount] }
+          - title: "Layer 4"
+            params: [stack1.layer4.instrument, stack1.layer4.volume, stack1.layer4.pan, stack1.layer4.coarse, stack1.layer4.fine]
+            parts:
+              - { caption: Playback, params: [stack1.layer4.reverse, stack1.layer4.delay, stack1.layer4.start] }
+              - { caption: Alternate envelope, params: [stack1.layer4.alt_env, stack1.layer4.alt_env.attack, stack1.layer4.alt_env.hold, stack1.layer4.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack1.layer4.pitch_env, stack1.layer4.pitch_env.decay, stack1.layer4.pitch_env.amount] }
+          - title: Layer switching
+            params: [stack1.switch.mode, stack1.switch.group, stack1.switch.source, stack1.switch.point1, stack1.switch.point2, stack1.switch.point3]
+          - title: LFO
+            params: [stack1.lfo.shape, stack1.lfo.rate, stack1.lfo.dest, stack1.lfo.amount]
+            parts:
+              - { caption: Footswitches, params: [stack1.fs3.dest, stack1.fs4.dest] }
+          - { title: "Modulation Patch 3", params: [stack1.patch3.source, stack1.patch3.dest, stack1.patch3.amount] }
+          - { title: "Modulation Patch 4", params: [stack1.patch4.source, stack1.patch4.dest, stack1.patch4.amount] }
+          - { title: "Modulation Patch 5", params: [stack1.patch5.source, stack1.patch5.dest, stack1.patch5.amount] }
+          - { title: "Modulation Patch 6", params: [stack1.patch6.source, stack1.patch6.dest, stack1.patch6.amount] }
+      - title: "Custom 2"
+        summary: "{stack2.layer1.instrument} · {stack2.switch.mode}"
+        panels:
+          - title: "Layer 1"
+            params: [stack2.layer1.instrument, stack2.layer1.volume, stack2.layer1.pan, stack2.layer1.coarse, stack2.layer1.fine]
+            parts:
+              - { caption: Playback, params: [stack2.layer1.reverse, stack2.layer1.delay, stack2.layer1.start] }
+              - { caption: Alternate envelope, params: [stack2.layer1.alt_env, stack2.layer1.alt_env.attack, stack2.layer1.alt_env.hold, stack2.layer1.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack2.layer1.pitch_env, stack2.layer1.pitch_env.decay, stack2.layer1.pitch_env.amount] }
+          - title: "Layer 2"
+            params: [stack2.layer2.instrument, stack2.layer2.volume, stack2.layer2.pan, stack2.layer2.coarse, stack2.layer2.fine]
+            parts:
+              - { caption: Playback, params: [stack2.layer2.reverse, stack2.layer2.delay, stack2.layer2.start] }
+              - { caption: Alternate envelope, params: [stack2.layer2.alt_env, stack2.layer2.alt_env.attack, stack2.layer2.alt_env.hold, stack2.layer2.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack2.layer2.pitch_env, stack2.layer2.pitch_env.decay, stack2.layer2.pitch_env.amount] }
+          - title: "Layer 3"
+            params: [stack2.layer3.instrument, stack2.layer3.volume, stack2.layer3.pan, stack2.layer3.coarse, stack2.layer3.fine]
+            parts:
+              - { caption: Playback, params: [stack2.layer3.reverse, stack2.layer3.delay, stack2.layer3.start] }
+              - { caption: Alternate envelope, params: [stack2.layer3.alt_env, stack2.layer3.alt_env.attack, stack2.layer3.alt_env.hold, stack2.layer3.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack2.layer3.pitch_env, stack2.layer3.pitch_env.decay, stack2.layer3.pitch_env.amount] }
+          - title: "Layer 4"
+            params: [stack2.layer4.instrument, stack2.layer4.volume, stack2.layer4.pan, stack2.layer4.coarse, stack2.layer4.fine]
+            parts:
+              - { caption: Playback, params: [stack2.layer4.reverse, stack2.layer4.delay, stack2.layer4.start] }
+              - { caption: Alternate envelope, params: [stack2.layer4.alt_env, stack2.layer4.alt_env.attack, stack2.layer4.alt_env.hold, stack2.layer4.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack2.layer4.pitch_env, stack2.layer4.pitch_env.decay, stack2.layer4.pitch_env.amount] }
+          - title: Layer switching
+            params: [stack2.switch.mode, stack2.switch.group, stack2.switch.source, stack2.switch.point1, stack2.switch.point2, stack2.switch.point3]
+          - title: LFO
+            params: [stack2.lfo.shape, stack2.lfo.rate, stack2.lfo.dest, stack2.lfo.amount]
+            parts:
+              - { caption: Footswitches, params: [stack2.fs3.dest, stack2.fs4.dest] }
+          - { title: "Modulation Patch 3", params: [stack2.patch3.source, stack2.patch3.dest, stack2.patch3.amount] }
+          - { title: "Modulation Patch 4", params: [stack2.patch4.source, stack2.patch4.dest, stack2.patch4.amount] }
+          - { title: "Modulation Patch 5", params: [stack2.patch5.source, stack2.patch5.dest, stack2.patch5.amount] }
+          - { title: "Modulation Patch 6", params: [stack2.patch6.source, stack2.patch6.dest, stack2.patch6.amount] }
+      - title: "Custom 3"
+        summary: "{stack3.layer1.instrument} · {stack3.switch.mode}"
+        panels:
+          - title: "Layer 1"
+            params: [stack3.layer1.instrument, stack3.layer1.volume, stack3.layer1.pan, stack3.layer1.coarse, stack3.layer1.fine]
+            parts:
+              - { caption: Playback, params: [stack3.layer1.reverse, stack3.layer1.delay, stack3.layer1.start] }
+              - { caption: Alternate envelope, params: [stack3.layer1.alt_env, stack3.layer1.alt_env.attack, stack3.layer1.alt_env.hold, stack3.layer1.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack3.layer1.pitch_env, stack3.layer1.pitch_env.decay, stack3.layer1.pitch_env.amount] }
+          - title: "Layer 2"
+            params: [stack3.layer2.instrument, stack3.layer2.volume, stack3.layer2.pan, stack3.layer2.coarse, stack3.layer2.fine]
+            parts:
+              - { caption: Playback, params: [stack3.layer2.reverse, stack3.layer2.delay, stack3.layer2.start] }
+              - { caption: Alternate envelope, params: [stack3.layer2.alt_env, stack3.layer2.alt_env.attack, stack3.layer2.alt_env.hold, stack3.layer2.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack3.layer2.pitch_env, stack3.layer2.pitch_env.decay, stack3.layer2.pitch_env.amount] }
+          - title: "Layer 3"
+            params: [stack3.layer3.instrument, stack3.layer3.volume, stack3.layer3.pan, stack3.layer3.coarse, stack3.layer3.fine]
+            parts:
+              - { caption: Playback, params: [stack3.layer3.reverse, stack3.layer3.delay, stack3.layer3.start] }
+              - { caption: Alternate envelope, params: [stack3.layer3.alt_env, stack3.layer3.alt_env.attack, stack3.layer3.alt_env.hold, stack3.layer3.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack3.layer3.pitch_env, stack3.layer3.pitch_env.decay, stack3.layer3.pitch_env.amount] }
+          - title: "Layer 4"
+            params: [stack3.layer4.instrument, stack3.layer4.volume, stack3.layer4.pan, stack3.layer4.coarse, stack3.layer4.fine]
+            parts:
+              - { caption: Playback, params: [stack3.layer4.reverse, stack3.layer4.delay, stack3.layer4.start] }
+              - { caption: Alternate envelope, params: [stack3.layer4.alt_env, stack3.layer4.alt_env.attack, stack3.layer4.alt_env.hold, stack3.layer4.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack3.layer4.pitch_env, stack3.layer4.pitch_env.decay, stack3.layer4.pitch_env.amount] }
+          - title: Layer switching
+            params: [stack3.switch.mode, stack3.switch.group, stack3.switch.source, stack3.switch.point1, stack3.switch.point2, stack3.switch.point3]
+          - title: LFO
+            params: [stack3.lfo.shape, stack3.lfo.rate, stack3.lfo.dest, stack3.lfo.amount]
+            parts:
+              - { caption: Footswitches, params: [stack3.fs3.dest, stack3.fs4.dest] }
+          - { title: "Modulation Patch 3", params: [stack3.patch3.source, stack3.patch3.dest, stack3.patch3.amount] }
+          - { title: "Modulation Patch 4", params: [stack3.patch4.source, stack3.patch4.dest, stack3.patch4.amount] }
+          - { title: "Modulation Patch 5", params: [stack3.patch5.source, stack3.patch5.dest, stack3.patch5.amount] }
+          - { title: "Modulation Patch 6", params: [stack3.patch6.source, stack3.patch6.dest, stack3.patch6.amount] }
+      - title: "Custom 4"
+        summary: "{stack4.layer1.instrument} · {stack4.switch.mode}"
+        panels:
+          - title: "Layer 1"
+            params: [stack4.layer1.instrument, stack4.layer1.volume, stack4.layer1.pan, stack4.layer1.coarse, stack4.layer1.fine]
+            parts:
+              - { caption: Playback, params: [stack4.layer1.reverse, stack4.layer1.delay, stack4.layer1.start] }
+              - { caption: Alternate envelope, params: [stack4.layer1.alt_env, stack4.layer1.alt_env.attack, stack4.layer1.alt_env.hold, stack4.layer1.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack4.layer1.pitch_env, stack4.layer1.pitch_env.decay, stack4.layer1.pitch_env.amount] }
+          - title: "Layer 2"
+            params: [stack4.layer2.instrument, stack4.layer2.volume, stack4.layer2.pan, stack4.layer2.coarse, stack4.layer2.fine]
+            parts:
+              - { caption: Playback, params: [stack4.layer2.reverse, stack4.layer2.delay, stack4.layer2.start] }
+              - { caption: Alternate envelope, params: [stack4.layer2.alt_env, stack4.layer2.alt_env.attack, stack4.layer2.alt_env.hold, stack4.layer2.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack4.layer2.pitch_env, stack4.layer2.pitch_env.decay, stack4.layer2.pitch_env.amount] }
+          - title: "Layer 3"
+            params: [stack4.layer3.instrument, stack4.layer3.volume, stack4.layer3.pan, stack4.layer3.coarse, stack4.layer3.fine]
+            parts:
+              - { caption: Playback, params: [stack4.layer3.reverse, stack4.layer3.delay, stack4.layer3.start] }
+              - { caption: Alternate envelope, params: [stack4.layer3.alt_env, stack4.layer3.alt_env.attack, stack4.layer3.alt_env.hold, stack4.layer3.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack4.layer3.pitch_env, stack4.layer3.pitch_env.decay, stack4.layer3.pitch_env.amount] }
+          - title: "Layer 4"
+            params: [stack4.layer4.instrument, stack4.layer4.volume, stack4.layer4.pan, stack4.layer4.coarse, stack4.layer4.fine]
+            parts:
+              - { caption: Playback, params: [stack4.layer4.reverse, stack4.layer4.delay, stack4.layer4.start] }
+              - { caption: Alternate envelope, params: [stack4.layer4.alt_env, stack4.layer4.alt_env.attack, stack4.layer4.alt_env.hold, stack4.layer4.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack4.layer4.pitch_env, stack4.layer4.pitch_env.decay, stack4.layer4.pitch_env.amount] }
+          - title: Layer switching
+            params: [stack4.switch.mode, stack4.switch.group, stack4.switch.source, stack4.switch.point1, stack4.switch.point2, stack4.switch.point3]
+          - title: LFO
+            params: [stack4.lfo.shape, stack4.lfo.rate, stack4.lfo.dest, stack4.lfo.amount]
+            parts:
+              - { caption: Footswitches, params: [stack4.fs3.dest, stack4.fs4.dest] }
+          - { title: "Modulation Patch 3", params: [stack4.patch3.source, stack4.patch3.dest, stack4.patch3.amount] }
+          - { title: "Modulation Patch 4", params: [stack4.patch4.source, stack4.patch4.dest, stack4.patch4.amount] }
+          - { title: "Modulation Patch 5", params: [stack4.patch5.source, stack4.patch5.dest, stack4.patch5.amount] }
+          - { title: "Modulation Patch 6", params: [stack4.patch6.source, stack4.patch6.dest, stack4.patch6.amount] }
+      - title: "Custom 5"
+        summary: "{stack5.layer1.instrument} · {stack5.switch.mode}"
+        panels:
+          - title: "Layer 1"
+            params: [stack5.layer1.instrument, stack5.layer1.volume, stack5.layer1.pan, stack5.layer1.coarse, stack5.layer1.fine]
+            parts:
+              - { caption: Playback, params: [stack5.layer1.reverse, stack5.layer1.delay, stack5.layer1.start] }
+              - { caption: Alternate envelope, params: [stack5.layer1.alt_env, stack5.layer1.alt_env.attack, stack5.layer1.alt_env.hold, stack5.layer1.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack5.layer1.pitch_env, stack5.layer1.pitch_env.decay, stack5.layer1.pitch_env.amount] }
+          - title: "Layer 2"
+            params: [stack5.layer2.instrument, stack5.layer2.volume, stack5.layer2.pan, stack5.layer2.coarse, stack5.layer2.fine]
+            parts:
+              - { caption: Playback, params: [stack5.layer2.reverse, stack5.layer2.delay, stack5.layer2.start] }
+              - { caption: Alternate envelope, params: [stack5.layer2.alt_env, stack5.layer2.alt_env.attack, stack5.layer2.alt_env.hold, stack5.layer2.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack5.layer2.pitch_env, stack5.layer2.pitch_env.decay, stack5.layer2.pitch_env.amount] }
+          - title: "Layer 3"
+            params: [stack5.layer3.instrument, stack5.layer3.volume, stack5.layer3.pan, stack5.layer3.coarse, stack5.layer3.fine]
+            parts:
+              - { caption: Playback, params: [stack5.layer3.reverse, stack5.layer3.delay, stack5.layer3.start] }
+              - { caption: Alternate envelope, params: [stack5.layer3.alt_env, stack5.layer3.alt_env.attack, stack5.layer3.alt_env.hold, stack5.layer3.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack5.layer3.pitch_env, stack5.layer3.pitch_env.decay, stack5.layer3.pitch_env.amount] }
+          - title: "Layer 4"
+            params: [stack5.layer4.instrument, stack5.layer4.volume, stack5.layer4.pan, stack5.layer4.coarse, stack5.layer4.fine]
+            parts:
+              - { caption: Playback, params: [stack5.layer4.reverse, stack5.layer4.delay, stack5.layer4.start] }
+              - { caption: Alternate envelope, params: [stack5.layer4.alt_env, stack5.layer4.alt_env.attack, stack5.layer4.alt_env.hold, stack5.layer4.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack5.layer4.pitch_env, stack5.layer4.pitch_env.decay, stack5.layer4.pitch_env.amount] }
+          - title: Layer switching
+            params: [stack5.switch.mode, stack5.switch.group, stack5.switch.source, stack5.switch.point1, stack5.switch.point2, stack5.switch.point3]
+          - title: LFO
+            params: [stack5.lfo.shape, stack5.lfo.rate, stack5.lfo.dest, stack5.lfo.amount]
+            parts:
+              - { caption: Footswitches, params: [stack5.fs3.dest, stack5.fs4.dest] }
+          - { title: "Modulation Patch 3", params: [stack5.patch3.source, stack5.patch3.dest, stack5.patch3.amount] }
+          - { title: "Modulation Patch 4", params: [stack5.patch4.source, stack5.patch4.dest, stack5.patch4.amount] }
+          - { title: "Modulation Patch 5", params: [stack5.patch5.source, stack5.patch5.dest, stack5.patch5.amount] }
+          - { title: "Modulation Patch 6", params: [stack5.patch6.source, stack5.patch6.dest, stack5.patch6.amount] }
+      - title: "Custom 6"
+        summary: "{stack6.layer1.instrument} · {stack6.switch.mode}"
+        panels:
+          - title: "Layer 1"
+            params: [stack6.layer1.instrument, stack6.layer1.volume, stack6.layer1.pan, stack6.layer1.coarse, stack6.layer1.fine]
+            parts:
+              - { caption: Playback, params: [stack6.layer1.reverse, stack6.layer1.delay, stack6.layer1.start] }
+              - { caption: Alternate envelope, params: [stack6.layer1.alt_env, stack6.layer1.alt_env.attack, stack6.layer1.alt_env.hold, stack6.layer1.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack6.layer1.pitch_env, stack6.layer1.pitch_env.decay, stack6.layer1.pitch_env.amount] }
+          - title: "Layer 2"
+            params: [stack6.layer2.instrument, stack6.layer2.volume, stack6.layer2.pan, stack6.layer2.coarse, stack6.layer2.fine]
+            parts:
+              - { caption: Playback, params: [stack6.layer2.reverse, stack6.layer2.delay, stack6.layer2.start] }
+              - { caption: Alternate envelope, params: [stack6.layer2.alt_env, stack6.layer2.alt_env.attack, stack6.layer2.alt_env.hold, stack6.layer2.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack6.layer2.pitch_env, stack6.layer2.pitch_env.decay, stack6.layer2.pitch_env.amount] }
+          - title: "Layer 3"
+            params: [stack6.layer3.instrument, stack6.layer3.volume, stack6.layer3.pan, stack6.layer3.coarse, stack6.layer3.fine]
+            parts:
+              - { caption: Playback, params: [stack6.layer3.reverse, stack6.layer3.delay, stack6.layer3.start] }
+              - { caption: Alternate envelope, params: [stack6.layer3.alt_env, stack6.layer3.alt_env.attack, stack6.layer3.alt_env.hold, stack6.layer3.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack6.layer3.pitch_env, stack6.layer3.pitch_env.decay, stack6.layer3.pitch_env.amount] }
+          - title: "Layer 4"
+            params: [stack6.layer4.instrument, stack6.layer4.volume, stack6.layer4.pan, stack6.layer4.coarse, stack6.layer4.fine]
+            parts:
+              - { caption: Playback, params: [stack6.layer4.reverse, stack6.layer4.delay, stack6.layer4.start] }
+              - { caption: Alternate envelope, params: [stack6.layer4.alt_env, stack6.layer4.alt_env.attack, stack6.layer4.alt_env.hold, stack6.layer4.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack6.layer4.pitch_env, stack6.layer4.pitch_env.decay, stack6.layer4.pitch_env.amount] }
+          - title: Layer switching
+            params: [stack6.switch.mode, stack6.switch.group, stack6.switch.source, stack6.switch.point1, stack6.switch.point2, stack6.switch.point3]
+          - title: LFO
+            params: [stack6.lfo.shape, stack6.lfo.rate, stack6.lfo.dest, stack6.lfo.amount]
+            parts:
+              - { caption: Footswitches, params: [stack6.fs3.dest, stack6.fs4.dest] }
+          - { title: "Modulation Patch 3", params: [stack6.patch3.source, stack6.patch3.dest, stack6.patch3.amount] }
+          - { title: "Modulation Patch 4", params: [stack6.patch4.source, stack6.patch4.dest, stack6.patch4.amount] }
+          - { title: "Modulation Patch 5", params: [stack6.patch5.source, stack6.patch5.dest, stack6.patch5.amount] }
+          - { title: "Modulation Patch 6", params: [stack6.patch6.source, stack6.patch6.dest, stack6.patch6.amount] }
+      - title: "Custom 7"
+        summary: "{stack7.layer1.instrument} · {stack7.switch.mode}"
+        panels:
+          - title: "Layer 1"
+            params: [stack7.layer1.instrument, stack7.layer1.volume, stack7.layer1.pan, stack7.layer1.coarse, stack7.layer1.fine]
+            parts:
+              - { caption: Playback, params: [stack7.layer1.reverse, stack7.layer1.delay, stack7.layer1.start] }
+              - { caption: Alternate envelope, params: [stack7.layer1.alt_env, stack7.layer1.alt_env.attack, stack7.layer1.alt_env.hold, stack7.layer1.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack7.layer1.pitch_env, stack7.layer1.pitch_env.decay, stack7.layer1.pitch_env.amount] }
+          - title: "Layer 2"
+            params: [stack7.layer2.instrument, stack7.layer2.volume, stack7.layer2.pan, stack7.layer2.coarse, stack7.layer2.fine]
+            parts:
+              - { caption: Playback, params: [stack7.layer2.reverse, stack7.layer2.delay, stack7.layer2.start] }
+              - { caption: Alternate envelope, params: [stack7.layer2.alt_env, stack7.layer2.alt_env.attack, stack7.layer2.alt_env.hold, stack7.layer2.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack7.layer2.pitch_env, stack7.layer2.pitch_env.decay, stack7.layer2.pitch_env.amount] }
+          - title: "Layer 3"
+            params: [stack7.layer3.instrument, stack7.layer3.volume, stack7.layer3.pan, stack7.layer3.coarse, stack7.layer3.fine]
+            parts:
+              - { caption: Playback, params: [stack7.layer3.reverse, stack7.layer3.delay, stack7.layer3.start] }
+              - { caption: Alternate envelope, params: [stack7.layer3.alt_env, stack7.layer3.alt_env.attack, stack7.layer3.alt_env.hold, stack7.layer3.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack7.layer3.pitch_env, stack7.layer3.pitch_env.decay, stack7.layer3.pitch_env.amount] }
+          - title: "Layer 4"
+            params: [stack7.layer4.instrument, stack7.layer4.volume, stack7.layer4.pan, stack7.layer4.coarse, stack7.layer4.fine]
+            parts:
+              - { caption: Playback, params: [stack7.layer4.reverse, stack7.layer4.delay, stack7.layer4.start] }
+              - { caption: Alternate envelope, params: [stack7.layer4.alt_env, stack7.layer4.alt_env.attack, stack7.layer4.alt_env.hold, stack7.layer4.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack7.layer4.pitch_env, stack7.layer4.pitch_env.decay, stack7.layer4.pitch_env.amount] }
+          - title: Layer switching
+            params: [stack7.switch.mode, stack7.switch.group, stack7.switch.source, stack7.switch.point1, stack7.switch.point2, stack7.switch.point3]
+          - title: LFO
+            params: [stack7.lfo.shape, stack7.lfo.rate, stack7.lfo.dest, stack7.lfo.amount]
+            parts:
+              - { caption: Footswitches, params: [stack7.fs3.dest, stack7.fs4.dest] }
+          - { title: "Modulation Patch 3", params: [stack7.patch3.source, stack7.patch3.dest, stack7.patch3.amount] }
+          - { title: "Modulation Patch 4", params: [stack7.patch4.source, stack7.patch4.dest, stack7.patch4.amount] }
+          - { title: "Modulation Patch 5", params: [stack7.patch5.source, stack7.patch5.dest, stack7.patch5.amount] }
+          - { title: "Modulation Patch 6", params: [stack7.patch6.source, stack7.patch6.dest, stack7.patch6.amount] }
+      - title: "Custom 8"
+        summary: "{stack8.layer1.instrument} · {stack8.switch.mode}"
+        panels:
+          - title: "Layer 1"
+            params: [stack8.layer1.instrument, stack8.layer1.volume, stack8.layer1.pan, stack8.layer1.coarse, stack8.layer1.fine]
+            parts:
+              - { caption: Playback, params: [stack8.layer1.reverse, stack8.layer1.delay, stack8.layer1.start] }
+              - { caption: Alternate envelope, params: [stack8.layer1.alt_env, stack8.layer1.alt_env.attack, stack8.layer1.alt_env.hold, stack8.layer1.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack8.layer1.pitch_env, stack8.layer1.pitch_env.decay, stack8.layer1.pitch_env.amount] }
+          - title: "Layer 2"
+            params: [stack8.layer2.instrument, stack8.layer2.volume, stack8.layer2.pan, stack8.layer2.coarse, stack8.layer2.fine]
+            parts:
+              - { caption: Playback, params: [stack8.layer2.reverse, stack8.layer2.delay, stack8.layer2.start] }
+              - { caption: Alternate envelope, params: [stack8.layer2.alt_env, stack8.layer2.alt_env.attack, stack8.layer2.alt_env.hold, stack8.layer2.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack8.layer2.pitch_env, stack8.layer2.pitch_env.decay, stack8.layer2.pitch_env.amount] }
+          - title: "Layer 3"
+            params: [stack8.layer3.instrument, stack8.layer3.volume, stack8.layer3.pan, stack8.layer3.coarse, stack8.layer3.fine]
+            parts:
+              - { caption: Playback, params: [stack8.layer3.reverse, stack8.layer3.delay, stack8.layer3.start] }
+              - { caption: Alternate envelope, params: [stack8.layer3.alt_env, stack8.layer3.alt_env.attack, stack8.layer3.alt_env.hold, stack8.layer3.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack8.layer3.pitch_env, stack8.layer3.pitch_env.decay, stack8.layer3.pitch_env.amount] }
+          - title: "Layer 4"
+            params: [stack8.layer4.instrument, stack8.layer4.volume, stack8.layer4.pan, stack8.layer4.coarse, stack8.layer4.fine]
+            parts:
+              - { caption: Playback, params: [stack8.layer4.reverse, stack8.layer4.delay, stack8.layer4.start] }
+              - { caption: Alternate envelope, params: [stack8.layer4.alt_env, stack8.layer4.alt_env.attack, stack8.layer4.alt_env.hold, stack8.layer4.alt_env.decay] }
+              - { caption: Pitch envelope, params: [stack8.layer4.pitch_env, stack8.layer4.pitch_env.decay, stack8.layer4.pitch_env.amount] }
+          - title: Layer switching
+            params: [stack8.switch.mode, stack8.switch.group, stack8.switch.source, stack8.switch.point1, stack8.switch.point2, stack8.switch.point3]
+          - title: LFO
+            params: [stack8.lfo.shape, stack8.lfo.rate, stack8.lfo.dest, stack8.lfo.amount]
+            parts:
+              - { caption: Footswitches, params: [stack8.fs3.dest, stack8.fs4.dest] }
+          - { title: "Modulation Patch 3", params: [stack8.patch3.source, stack8.patch3.dest, stack8.patch3.amount] }
+          - { title: "Modulation Patch 4", params: [stack8.patch4.source, stack8.patch4.dest, stack8.patch4.amount] }
+          - { title: "Modulation Patch 5", params: [stack8.patch5.source, stack8.patch5.dest, stack8.patch5.amount] }
+          - { title: "Modulation Patch 6", params: [stack8.patch6.source, stack8.patch6.dest, stack8.patch6.amount] }
+    parameters:
+      - { id: patch1.source, name: "Patch 1 Source", offset: 12, range: [0, 9], param: 12, label: "Source", group: "Modulation Patch 1" }
+      - { id: patch1.dest, name: "Patch 1 Destination", widget: menu, offset: 13, range: [0, 57], param: 13, label: "Destination", group: "Modulation Patch 1" }
+      - { id: patch1.amount, name: "Patch 1 Amount", offset: 14, word: le14, signed: true, range: [-128, 127], param: 14, label: "Amount", group: "Modulation Patch 1" }
+      - { id: patch2.source, name: "Patch 2 Source", offset: 16, range: [0, 9], param: 15, label: "Source", group: "Modulation Patch 2" }
+      - { id: patch2.dest, name: "Patch 2 Destination", widget: menu, offset: 17, range: [0, 57], param: 16, label: "Destination", group: "Modulation Patch 2" }
+      - { id: patch2.amount, name: "Patch 2 Amount", offset: 18, word: le14, signed: true, range: [-128, 127], param: 17, label: "Amount", group: "Modulation Patch 2" }
+      - { id: fs1.dest, name: "Footswitch 1 Destination", widget: menu, offset: 20, range: [0, 39], param: 18, label: "Footswitch 1", group: "Footswitches" }
+      - { id: fs2.dest, name: "Footswitch 2 Destination", widget: menu, offset: 21, range: [0, 39], param: 19, label: "Footswitch 2", group: "Footswitches" }
+      - { id: trigger_tempo, name: "Trigger Tempo", offset: 22, word: le14, range: [0, 240], param: 20, group: "Kit" }
+      - { id: velocity_curve, name: "Velocity Curve", offset: 24, range: [0, 9], param: 21, group: "Kit" }
+      - repeat: { as: zone, from: 1, count: 24, stride: 15, base: 25 }
+        section: "Zone {zone}"
+        caption: { row: "Zone {zone}", title: "Zone {zone}", column: Zone }
+        table: [stack, low_key, high_key, volume, pan, output]
+        param_base: 4096           # zone parameters: 01 zzzzz in the high byte
+        param_stride: 128
+        parameters:
+          - { id: stack, name: "Stack", widget: menu, offset: 0, word: le14, range: [0, 556], param: 0, enum: stacks, group: "Stack" }
+          - { id: low_key, name: "Low Key", offset: 2, range: [0, 127], param: 1, display: "note(value)", group: "Key Range" }
+          - { id: high_key, name: "High Key", offset: 3, range: [0, 127], param: 2, display: "note(value)", group: "Key Range" }
+          - { id: coarse, name: "Coarse Tune", offset: 4, bits: { shift: 0, width: 7 }, signed: true, range: [-48, 48], param: 3, group: "Tuning" }
+          - { id: fine, name: "Fine Tune", offset: 5, bits: { shift: 0, width: 7 }, signed: true, range: [-64, 63], param: 4, group: "Tuning" }
+          - { id: volume, name: "Volume", offset: 6, range: [0, 127], param: 5, group: "Output" }
+          - { id: pan, name: "Pan", offset: 7, bits: { shift: 0, width: 7 }, signed: true, range: [-8, 7], param: 6, enum: zone_pan, group: "Output" }
+          - { id: output, name: "Submix", offset: 8, range: [0, 15], param: 7, group: "Output" }
+          - { id: assign, name: "Assignment Mode", widget: menu, offset: 9, range: [0, 13], param: 8, enum: assign_modes, group: "Play" }
+          - { id: nontranspose, name: "Nontranspose", widget: switch, offset: 10, range: [0, 1], param: 9, enum: ["Off", "On"], group: "Play" }
+          - { id: patch1, name: "Modulation Patch 1", widget: switch, offset: 11, range: [0, 1], param: 10, enum: ["Off", "On"], label: "Patch 1", group: "Enable" }
+          - { id: patch2, name: "Modulation Patch 2", widget: switch, offset: 12, range: [0, 1], param: 11, enum: ["Off", "On"], label: "Patch 2", group: "Enable" }
+          - { id: fs1, name: "Footswitch 1", widget: switch, offset: 13, range: [0, 1], param: 12, enum: ["Off", "On"], group: "Enable" }
+          - { id: fs2, name: "Footswitch 2", widget: switch, offset: 14, range: [0, 1], param: 13, enum: ["Off", "On"], group: "Enable" }
+      - repeat: { as: stack, from: 1, count: 8, stride: 111, base: 385 }
+        section: "Custom Stack {stack}"
+        caption: { row: "Custom {stack}", title: "Custom Stack {stack}", column: Stack }
+        table: [patch3.source, lfo.shape, switch.mode]
+        param_base: 8192           # stack parameters: 10 sss ll in the high byte
+        param_stride: 512
+        parameters:
+          # The stack's 10-character name: kept as it is (not editable yet)
+          - { id: name, offset: 0, length: 10, raw: true, group: "Name" }
+          - { id: patch3.source, name: "Patch 3 Source", offset: 10, range: [0, 9], param: 10, label: "Source", group: "Modulation Patch 3" }
+          - { id: patch3.dest, name: "Patch 3 Destination", widget: menu, offset: 11, range: [0, 57], param: 11, label: "Destination", group: "Modulation Patch 3" }
+          - { id: patch3.amount, name: "Patch 3 Amount", offset: 12, word: le14, signed: true, range: [-128, 127], param: 12, label: "Amount", group: "Modulation Patch 3" }
+          - { id: patch4.source, name: "Patch 4 Source", offset: 14, range: [0, 9], param: 13, label: "Source", group: "Modulation Patch 4" }
+          - { id: patch4.dest, name: "Patch 4 Destination", widget: menu, offset: 15, range: [0, 57], param: 14, label: "Destination", group: "Modulation Patch 4" }
+          - { id: patch4.amount, name: "Patch 4 Amount", offset: 16, word: le14, signed: true, range: [-128, 127], param: 15, label: "Amount", group: "Modulation Patch 4" }
+          - { id: patch5.source, name: "Patch 5 Source", offset: 18, range: [0, 9], param: 16, label: "Source", group: "Modulation Patch 5" }
+          - { id: patch5.dest, name: "Patch 5 Destination", widget: menu, offset: 19, range: [0, 57], param: 17, label: "Destination", group: "Modulation Patch 5" }
+          - { id: patch5.amount, name: "Patch 5 Amount", offset: 20, word: le14, signed: true, range: [-128, 127], param: 18, label: "Amount", group: "Modulation Patch 5" }
+          - { id: patch6.source, name: "Patch 6 Source", offset: 22, range: [0, 9], param: 19, label: "Source", group: "Modulation Patch 6" }
+          - { id: patch6.dest, name: "Patch 6 Destination", widget: menu, offset: 23, range: [0, 57], param: 20, label: "Destination", group: "Modulation Patch 6" }
+          - { id: patch6.amount, name: "Patch 6 Amount", offset: 24, word: le14, signed: true, range: [-128, 127], param: 21, label: "Amount", group: "Modulation Patch 6" }
+          - { id: fs3.dest, name: "Footswitch 3 Destination", widget: menu, offset: 26, range: [0, 15], param: 22, label: "Footswitch 3", group: "Footswitches" }
+          - { id: fs4.dest, name: "Footswitch 4 Destination", widget: menu, offset: 27, range: [0, 15], param: 23, label: "Footswitch 4", group: "Footswitches" }
+          - { id: lfo.amount, name: "LFO Amount", offset: 28, word: le14, signed: true, range: [-128, 127], param: 24, label: "Amount", group: "LFO" }
+          - { id: lfo.shape, name: "LFO Shape", offset: 30, range: [0, 3], param: 25, enum: lfo_shapes, label: "Shape", group: "LFO" }
+          - { id: lfo.rate, name: "LFO Rate", offset: 31, range: [0, 63], param: 26, label: "Rate", group: "LFO" }
+          - { id: lfo.dest, name: "LFO Destination", offset: 32, range: [0, 10], param: 27, label: "Destination", group: "LFO" }
+          - { id: switch.mode, name: "Switch Mode", offset: 33, range: [0, 7], param: 28, enum: switch_modes, label: "Mode", group: "Layer Switching" }
+          - { id: switch.group, name: "Switch Group", offset: 34, range: [0, 1], param: 29, enum: switch_groups, label: "Group", group: "Layer Switching" }
+          - { id: switch.source, name: "Switch Source", offset: 35, range: [0, 10], param: 30, enum: switch_sources, label: "Source", group: "Layer Switching" }
+          - { id: switch.point1, name: "Switch Point 1", offset: 36, range: [0, 127], param: 31, label: "Point 1", group: "Layer Switching" }
+          - { id: switch.point2, name: "Switch Point 2", offset: 37, range: [0, 127], param: 32, label: "Point 2", group: "Layer Switching" }
+          - { id: switch.point3, name: "Switch Point 3", offset: 38, range: [0, 127], param: 33, label: "Point 3", group: "Layer Switching" }
+          - repeat: { as: layer, from: 1, count: 4, stride: 18, base: 39 }
+            caption: { row: "Layer {layer}", title: "Layer {layer}", column: Layer }
+            table: [instrument, volume, pan, coarse]
+            param_stride: 128
+            parameters:
+              - { id: instrument, name: "Instrument", widget: menu, offset: 0, word: le14, range: [0, 221], param: 64, enum: instruments, group: "Instrument" }
+              - { id: coarse, name: "Coarse Tune", offset: 2, bits: { shift: 0, width: 7 }, signed: true, range: [-48, 48], param: 65, group: "Instrument" }
+              - { id: fine, name: "Fine Tune", offset: 3, bits: { shift: 0, width: 7 }, signed: true, range: [-64, 63], param: 66, group: "Instrument" }
+              - { id: volume, name: "Volume", offset: 4, range: [0, 127], param: 67, group: "Instrument" }
+              - { id: pan, name: "Pan", offset: 5, bits: { shift: 0, width: 7 }, signed: true, range: [-7, 7], param: 68, group: "Instrument" }
+              - { id: reverse, name: "Reverse", widget: switch, offset: 6, range: [0, 1], param: 69, enum: ["Off", "On"], group: "Playback" }
+              - { id: delay, name: "Delay", offset: 7, range: [0, 63], param: 70, group: "Playback" }
+              - { id: start, name: "Sound Start", offset: 8, word: le14, range: [0, 255], param: 71, group: "Playback" }
+              - { id: alt_env, name: "Alternate Envelope", widget: switch, offset: 10, range: [0, 1], param: 72, enum: ["Off", "On"], label: "On", group: "Alternate Envelope" }
+              - { id: alt_env.attack, name: "Alt Env Attack", offset: 11, range: [0, 63], param: 73, label: "Attack", group: "Alternate Envelope" }
+              - { id: alt_env.hold, name: "Alt Env Hold", offset: 12, range: [0, 63], param: 74, label: "Hold", group: "Alternate Envelope" }
+              - { id: alt_env.decay, name: "Alt Env Decay", offset: 13, range: [0, 63], param: 75, label: "Decay", group: "Alternate Envelope" }
+              - { id: pitch_env, name: "Pitch Envelope", widget: switch, offset: 14, range: [0, 1], param: 76, enum: ["Off", "On"], label: "On", group: "Pitch Envelope" }
+              - { id: pitch_env.decay, name: "Pitch Env Decay", offset: 15, range: [0, 63], param: 77, label: "Decay", group: "Pitch Envelope" }
+              - { id: pitch_env.amount, name: "Pitch Env Amount", offset: 16, word: le14, signed: true, range: [-256, 255], param: 78, label: "Amount", group: "Pitch Envelope" }
+
+  master:
+    label: Master
+    size: 180
+    area: master_settings
+    recall: false              # the unit's own settings: backed up, never sent on project load
+    param_message: param_value
+    parameters:
+      - { id: basic_channel, name: "Basic Channel", offset: 0, range: [0, 15], param: 12288, display: "value + 1", group: "MIDI" }
+      - { id: master_tune, name: "Master Tune", offset: 1, range: [0, 127], param: 12289, display: "value - 64", group: "Tuning" }
+      - { id: transpose, name: "Transpose", offset: 2, bits: { shift: 0, width: 7 }, signed: true, range: [-12, 12], param: 12290, group: "Tuning" }
+      - { id: midi_mode, name: "MIDI Mode", offset: 3, range: [0, 2], param: 12291, enum: midi_modes, group: "MIDI" }
+      - { id: device_id, name: "Device ID", offset: 4, range: [0, 15], param: 12292, group: "MIDI" }
+      - { id: mode_change, name: "Mode Change", offset: 5, range: [0, 1], param: 12293, enum: ["Disabled", "Enabled"], group: "MIDI" }
+      - { id: volume_cc, name: "Volume Controller", offset: 6, range: [0, 95], param: 12294, group: "Controllers" }
+      - { id: pan_cc, name: "Pan Controller", offset: 7, range: [0, 95], param: 12295, group: "Controllers" }
+      - { id: controller_a, name: "Controller A", offset: 8, range: [0, 95], param: 12296, group: "Controllers" }
+      - { id: controller_b, name: "Controller B", offset: 9, range: [0, 95], param: 12297, group: "Controllers" }
+      - { id: controller_c, name: "Controller C", offset: 10, range: [0, 95], param: 12298, group: "Controllers" }
+      - { id: controller_d, name: "Controller D", offset: 11, range: [0, 95], param: 12299, group: "Controllers" }
+      - { id: footswitch1_cc, name: "Footswitch 1 Controller", offset: 12, range: [0, 95], param: 12300, group: "Controllers" }
+      - { id: footswitch2_cc, name: "Footswitch 2 Controller", offset: 13, range: [0, 95], param: 12301, group: "Controllers" }
+      - { id: footswitch3_cc, name: "Footswitch 3 Controller", offset: 14, range: [0, 95], param: 12302, group: "Controllers" }
+      - { id: footswitch4_cc, name: "Footswitch 4 Controller", offset: 15, range: [0, 95], param: 12303, group: "Controllers" }
+      - { id: trigger_tempo, name: "Global Trigger Tempo", offset: 16, word: le14, range: [0, 242], param: 12304, group: "Trigger Tempo" }
+      - { id: auto_select, name: "Auto-Select", widget: switch, offset: 18, range: [0, 1], param: 12305, enum: ["Off", "On"], group: "MIDI" }
+      - { id: remote_edit, name: "Remote Edit", widget: switch, offset: 19, range: [0, 1], param: 12306, enum: ["Off", "On"], group: "MIDI" }
+      - { id: submix1, name: "Submix 1 Output", offset: 20, range: [0, 8], param: 12320, label: "Submix 1", group: "Submix Outputs" }
+      - { id: submix2, name: "Submix 2 Output", offset: 21, range: [0, 8], param: 12321, label: "Submix 2", group: "Submix Outputs" }
+      - { id: submix3, name: "Submix 3 Output", offset: 22, range: [0, 8], param: 12322, label: "Submix 3", group: "Submix Outputs" }
+      - { id: submix4, name: "Submix 4 Output", offset: 23, range: [0, 8], param: 12323, label: "Submix 4", group: "Submix Outputs" }
+      - { id: submix5, name: "Submix 5 Output", offset: 24, range: [0, 8], param: 12324, label: "Submix 5", group: "Submix Outputs" }
+      - { id: submix6, name: "Submix 6 Output", offset: 25, range: [0, 8], param: 12325, label: "Submix 6", group: "Submix Outputs" }
+      - { id: submix7, name: "Submix 7 Output", offset: 26, range: [0, 8], param: 12326, label: "Submix 7", group: "Submix Outputs" }
+      - { id: submix8, name: "Submix 8 Output", offset: 27, range: [0, 8], param: 12327, label: "Submix 8", group: "Submix Outputs" }
+      - { id: submix9, name: "Submix 9 Output", offset: 28, range: [0, 8], param: 12328, label: "Submix 9", group: "Submix Outputs" }
+      - { id: submix10, name: "Submix 10 Output", offset: 29, range: [0, 8], param: 12329, label: "Submix 10", group: "Submix Outputs" }
+      - { id: submix11, name: "Submix 11 Output", offset: 30, range: [0, 8], param: 12330, label: "Submix 11", group: "Submix Outputs" }
+      - { id: submix12, name: "Submix 12 Output", offset: 31, range: [0, 8], param: 12331, label: "Submix 12", group: "Submix Outputs" }
+      - { id: submix13, name: "Submix 13 Output", offset: 32, range: [0, 8], param: 12332, label: "Submix 13", group: "Submix Outputs" }
+      - { id: submix14, name: "Submix 14 Output", offset: 33, range: [0, 8], param: 12333, label: "Submix 14", group: "Submix Outputs" }
+      - { id: submix15, name: "Submix 15 Output", offset: 34, range: [0, 8], param: 12334, label: "Submix 15", group: "Submix Outputs" }
+      - { id: submix16, name: "Submix 16 Output", offset: 35, range: [0, 8], param: 12335, label: "Submix 16", group: "Submix Outputs" }
+      - repeat: { as: ch, from: 1, count: 16, stride: 9, base: 36 }
+        section: "MIDI Channel {ch}"
+        caption: { row: "Channel {ch}", title: "MIDI Channel {ch}", column: Channel }
+        table: [kit, volume, pan, enable, zone_map]
+        param_base: 12288          # per channel: 11 x cccc in the high byte
+        param_stride: 128
+        parameters:
+          - { id: kit, name: "Kit", offset: 0, word: le14, range: [0, 127], param: 64, group: "Channel" }
+          - { id: volume, name: "Volume", offset: 2, range: [0, 127], param: 65, group: "Channel" }
+          - { id: pan, name: "Pan", offset: 3, bits: { shift: 0, width: 7 }, signed: true, range: [-8, 7], param: 66, enum: channel_pan, group: "Channel" }
+          - { id: velocity_curve, name: "Velocity Curve", offset: 4, range: [0, 10], param: 67, group: "Channel" }
+          - { id: envelope_mode, name: "Envelope Mode", offset: 5, range: [0, 1], param: 68, enum: envelope_modes, group: "Channel" }
+          - { id: enable, name: "Channel", widget: switch, offset: 6, range: [0, 1], param: 69, enum: ["Off", "On"], label: "Enabled", group: "Channel" }
+          - { id: program_change, name: "Program Change", widget: switch, offset: 7, range: [0, 1], param: 70, enum: ["Off", "On"], group: "Channel" }
+          - { id: zone_map, name: "Zone Map", offset: 8, range: [0, 10], param: 71, group: "Channel" }
+
+  program_map:
+    label: Program Map
+    size: 256
+    area: program_map
+    recall: false
+    parameters:
+      - repeat: { as: pc, from: 0, count: 128, stride: 2 }
+        section: "Program Map"
+        caption: { row: "Program {pc}", title: "Program {pc}", column: Program }
+        table: [kit]
+        parameters:
+          - { id: kit, name: "Kit", offset: 0, word: le14, range: [0, 127], automatable: false }
+
+banks:
+  # Kits 0-63 are ROM. Store writes a user kit with its dump and reads it back: the unit doesn't
+  # acknowledge a kit it's sent.
+  kits: { label: "Kits (128)", patch: kit, area: kit_memory, slot_names: "{index:03}", store: dump, writable: [64, 127] }
+
+enums:
+  zone_pan: [ "=Stack", "-7", "-6", "-5", "-4", "-3", "-2", "-1", "0", "+1", "+2", "+3", "+4", "+5", "+6", "+7" ]
+  channel_pan: [ "Kit", "-7", "-6", "-5", "-4", "-3", "-2", "-1", "0", "+1", "+2", "+3", "+4", "+5", "+6", "+7" ]
+  assign_modes: [ "Poly (32)", "Poly (8)", "Poly (4)", "Mono", "Layer Mono 1", "Layer Mono 2", "Exclusive 1", "Exclusive 2", "Exclusive 3", "Exclusive 4", "Exclusive 5", "Exclusive 6", "Exclusive 7", "Exclusive 8" ]
+  lfo_shapes: [ "Triangle", "Sine", "Sawtooth", "Square" ]
+  switch_modes: [ "Off", "Crossfade", "Threshold", "Hi-Hat", "Alternate 1", "Alternate 2", "Random 1", "Random 2" ]
+  switch_groups: [ "1/2/3/4", "1+2/3+4" ]
+  switch_sources: [ "Velocity", "Trigger Rate", "Random Number", "Controller A", "Controller B", "Controller C", "Controller D", "Footswitch 1", "Footswitch 2", "Footswitch 3", "Footswitch 4" ]
+  midi_modes: [ "Omni", "Poly", "Multi" ]
+  envelope_modes: [ "Trigger", "Gate" ]
+  # The unit's stack list (List Request 1): 0 none, 1-8 the kit's custom stacks, then these.
+  stacks: [ "None", "Custom 1", "Custom 2", "Custom 3", "Custom 4", "Custom 5", "Custom 6", "Custom 7", "Custom 8",
+           "Dry Kick 1", "Dry Kick 2", "Dry Kick 3", "Dry Kick 4", "Dry Kick 5", "Dry Kick 6", "RoomKick 1", "RoomKick 2",
+           "Gated Kick", "Round Kick", "The Kicker", "Fat Kick", "MansionKck", "BigFoot", "Bonzo Kick", "Good Kick",
+           "Wet Kick 1", "Wet Kick 2", "Wet Kick 3", "Wet Kick 4", "Wet Kick 5", "Thick Kick", "Kick Punch", "Reek Keek",
+           "ModSnapKik", "KahnboKick", "Metal Kick", "Havok Kick", "Cave Kick", "Boom Bass", "Bellow Kik", "Kooky Kick",
+           "Kick Space", "DrkK-Space", "HouseKick1", "HouseKick2", "HouseKick3", "Dance Kick", "Rap Kick", "ModToneRap",
+           "CymbalKick", "Floor Kick", "Janz Kick", "Mambo Kick", "RapperKicK", "Kick In", "SuprSinKik", "ButtKicker",
+           "Space Kick", "GrowthKick", "Tam Kick 1", "Tam Kick 2", "Tam Kick 3", "KickShake1", "KickShake2", "TikKick",
+           "KidzKick", "Trash Kick", "Orch Bass", "Earth Kick", "BigBassDrm", "Stereo BD", "Timpani", "KettleDrum",
+           "KettleDrm2", "Jazz Kick", "Dry Snare", "Dry Rim", "Dry Click1", "Dry Click2", "Arid Snare", "BrushSnr A",
+           "BrushSnr B", "BrushSnr C", "SnapSnare1", "SnapSnare2", "SnapSnare3", "SnapSnare4", "SnapSnare5", "SnapSnare6",
+           "BrushSweep", "Room Snr 1", "Room Snr 2", "Stereo Snr", "BigSnare", "Body Snare", "God`sSnare", "TightSnare",
+           "Big Whack", "SmackSnare", "ModrnSnare", "TonalSnare", "BonzoSnare", "Dans Snare", "Tite Snare", "Slap Snare",
+           "ModernTwin", "SnareCentr", "SpaceSnare", "Arobic Snr", "BigFatSnr", "WetSnare 1", "WetSnare 2", "WetSnare 3",
+           "WetSnare 4", "AmbientSnr", "Ambi-Snr 1", "Ambi-Snr 2", "Krakatoa!", "ModVerbSnr", "ModVerbRim", "ModPan Snr",
+           "ReverbaRim", "Rim Snare", "MetalSnare", "PrariSnare", "SNARE 1157", "SNARE AMB!", "Noisy SNR", "BigOSnare",
+           "HerboSnare", "KookySnare", "ToughSnare", "SnareSmash", "Pipe Snare", "SewerSnare", "Ringer", "Ratt Dance",
+           "Canon Snr1", "Canon Snr2", "Canon Snr3", "DanceSnare", "Analog Snr", "SynthSnare", "HouseSnr 1", "HouseSnr 2",
+           "HouseSnr 3", "HouseSnr 4", "HouseSnr 5", "HouseSnr 6", "PW Snarey", "RapperSnar", "TamboSnare", "DeepTamSnr",
+           "GarbageBoy", "TrashSnr 1", "TrashSnr 2", "TrashSnr 3", "TrashSnr 4", "Bullet Snr", "BrushDance", "RimTinTin",
+           "Vel-XSnare", "TamSnare 1", "TamSnare 2", "ClaveSnare", "Clap Snare", "BckwrdSnr1", "BckwrdSnr2", "BckwrdSnr3",
+           "BckwrdSnr4", "RevSnare 1", "RevSnare 2", "RevSnare 3", "CentrRvrse", "BbandSnare", "BbandRim", "BbandClick",
+           "PsykoSnare", "SweptSnare", "Dry 12\"Tom", "Dry 16\"Tom", "BrushedTom", "Punch Tom", "SloppyToms", "2 Head Tom",
+           "Tim &Tom", "Tuned Tom", "Rock Tom X", "Room Tom 1", "Room Tom 2", "ElectroTom", "SubaTomic", "Ambi Tom 1",
+           "Ambi Tom 2", "Power Toms", "PowerTom 1", "PowerTom 2", "PowerTom 3", "PowerTom 4", "Real Tom", "Epic Tom",
+           "ResonanTom", "EleckTom", "Tom StackX", "dB Toms", "Tom Hall", "TommyToon", "HomieTom", "House Toms",
+           "TunedTomz", "AnalogToms", "Roto Dance", "Roto2", "Minor Tom", "Apache", "Tacky Bang", "Pots &Pans",
+           "Stereo Tom", "BbandTom", "WunderTom", "Echo Tom", "Pitch Toms", "Syn-Tom", "AcousRoto1", "ElecTomic",
+           "Echo Tom X", "FallingTom", "Bckwrd Tom", "ModTomFall", "ModWundTom", "ModBrshTom", "ModEchoTom", "HihatAshut",
+           "HihatA 1/3", "HihatA 2/3", "HihatAopen", "HihatAstmp", "HihatBshut", "HihatB 1/3", "HihatB 2/3", "HihatBopen",
+           "HihatBstmp", "ModHiHat 1", "ModHiHat 2", "ClsTipHatA", "OpenHiHatA", "OpenHiHatB", "ClsTipHatB", "1/2OpnHatB",
+           "PedalHat B", "MetalHat1", "MetalHat2", "MetalHat3", "Syn Hat 1", "Syn Hat 2", "SynthHat A", "SynthHat B",
+           "Elec Hat 1", "Elec Hat 2", "Elec Hat 3", "Elec Hat 4", "DanceHat 1", "DanceHat 2", "HouseHat 1", "HouseHat 2",
+           "HouseHat 3", "HouseHat 4", "HouseHat 5", "HouseHat 6", "Tam Hat", "Beasty Hat", "BeastyOpen", "Horny Hat",
+           "Blasty Hat", "NoiseHat A", "NoiseHat B", "NoiseHat C", "Hatsoff", "Hats Off2U", "BbandHatCl", "BbandHatOp",
+           "BbandHatSt", "ServoHat#1", "ServoHat#2", "ServoHat#3", "Bckwrd Hat", "16\"Crash 1", "16\"Choke 1", "16\"Crash 2",
+           "19\" Pang", "Ride Ping", "Ride Bell", "MallCymbal", "China Gong", "MalletRoll", "ComboCrash", "Dubl Crash",
+           "Cymb.Decay", "HypeRidCym", "PangCymbal", "Big Crash", "Vlcty Ride", "DarkCymbl1", "DarkCymbl2", "HouseCymbl",
+           "CrashDance", "SplshDance", "SoChokeMe", "FingerCymb", "GongO`Doom", "Cymbal Six", "SFX 1", "SFX 2",
+           "SFX 3", "SmashCymbl", "BrashCymbl", "SteroCrash", "StereoMalt", "Hypereal", "BckwrdCmbl", "Bckwrd Cym",
+           "NoiseBurst", "Big Thwack", "WhiteNoise", "Big Rasp", "Big Hammer", "MetalStack", "Stilleto", "StletoFlng",
+           "Pipe", "Clank", "Lazer Hit", "SonicCrack", "RapScratch", "DublScrch1", "DublScrch2", "Syn Scrtch",
+           "ErsatScrch", "BASScratch", "Squea...", "FingerSnap", "RevSnapper", "Rvrb Snaps", "Hand Claps", "Fat Claps",
+           "Odd Claps", "Wack Claps", "Klapz", "RapClav", "Vox Eek!!", "Bckwrd Swp", "Hand Drum", "AnalogTick",
+           "KickCymbal", "Choke-Pipe", "ChokeClank", "Castapan", "Tick Tock", "ThwackEcho", "Raspiness", "TempleBlok",
+           "Agogo Bell", "Triangle", "TringlMute", "HiTriangle", "Clave", "Castanet", "Wood Block", "Tamborine",
+           "Cowbell", "Cow Block", "Ambi-Stick", "BbandCwbel", "Cowtombell", "Stereo Mba", "SynCelesta", "Carillon",
+           "Log Drum", "Vibrations", "Shakatam", "Synclaves", "PlasticCow", "Octarimba", "Mambo Open", "Mambo Clsd",
+           "Campana Op", "CampanaHel", "ChaCha Opn", "ChaCha Cls", "CabasaFrnt", "CabasaBack", "CabasaRoll", "Guiro Down",
+           "Guiro Up", "ShekereNet", "ShekereSnp", "ShakerBack", "ShakerFrnt", "Timbale 1a", "Timbale 1b", "Timbale 1c",
+           "Timbale 2a", "Timbale 2b", "Timbale 2c", "Tumba Tone", "Tumba Rim", "QuintoTone", "QuintoSlpO", "QuintoSlpC",
+           "Quinto Tip", "QuintoHeel", "HembraTone", "HembraSlap", "MachoTip L", "MachoTip R", "Macho Rim", "Macho Tone",
+           "Macho Slap", "SlideConga", "Shake It", "Conga Set", "Indo Steel", "Bongo!Boy!", "Tone Drum", "VlctyGuiro",
+           "Bass 1", "BalzyBass", "Synth Bass", "LazerBass", "Bass Stack", "ModBassTon", "ModWoofTon", "ModSawTone",
+           "ModPipeTon", "MonstaBass", "Hip Moog", "Rap Moog", "Warm Bass", "StoneBone", "Amazon", "Hallowell",
+           "Star Tree", "Thundadome", "ShakerDrum", "Drumborine", "Gutt Bust", "Dust Pang", "WarbleWave", "TempleBell",
+           "VoxFreak 1", "VoxFreak 2", "Synth Lead", "Metalimba", "Red Sky", "JungleNite", "Kalimdrum", "Pit o Doom",
+           "ShakerDrm2", "Silvoon", "Big Al", "Woodpecker", "Ganga Log", "Pipeline", "Springz", "MelodicBel",
+           "ShakerBel1", "ShakerBel2", "MutntMal1", "MutntMal2", "BkwrdAgogo", "Big Pipe", "Marimboid", "House Pipe",
+           "WierdOSlap", "TinkleTine", "Bellhause", "GoldenGate", "Mod Shots", "Surfin`USA", "VlctySweep", "Metl Ketl",
+           "Klincker", "Crackssss!", "SpaceStone", "Fantasy 99", "Zapster", "Cymbaline", "Mega Garbo", "BAM BAM",
+           "SuperSprng", "ToneDrum 2", "Industry", "MastrBlast", "IceMissile", "Fire Biter", " DUNK", "Klinkle",
+           "Pipertam", "Bellism", "Jangler", "DoubleDrum", "MysticLand", "Macho Cow", "Inner Val", "Fibersnap",
+           "WholeTone1", "WholeTone2", "Gong Pow", "RitualDrum", "CymbalDrum", "Springy", "BabyBreath", "Bent China",
+           "Ant Itch", "Water Pin", "Sigh...", "Indian Man", "Hat Thang", "Thwack", "Crack", "CircleNoys",
+           "GongAttack", "UFOs", "Cheering", "GeneratorX", "Noise FX", "SnrPeggLft", "SnrPeggRgt", "Pipegg Lft",
+           "Pipegg Rgt", "Rocket #1", "Rocket #2", "Tweek", "EarSpliter", "SpaceBlock", "Cool FX", "Qool KlanQ",
+           "Stick/Tamb", "The Shaker", "The Stick", "Twank", "MegaPlanks", "TemplODoom", "Glong", "GiantRtcht",
+           "Echo Thud", "Awk Bosk", "Gymnasium", "Klicker", "Der Aufish", "Bubl Trubl", "FunkinNoys", "Lazer Slew",
+           "Kloggers", "Rasparity", "DrumTree", "TheyreHere" ]
+  # The unit's instrument list (List Request 2), sound set 0: 0 none, then these.
+  instruments: [ "None",
+                "Dry Kick 1", "Dry Kick 2", "Dry Kick 3", "Room Kick 1", "Room Kick 2", "Wet Kick 1", "Wet Kick 2", "Wet Kick 3",
+                "Machine K1", "Machine K2", "Rap Kick", "Orch Bass", "Dry Snare 1", "Dry Snare 2", "Dry Snare 3", "Dry Rim 3",
+                "Dry Click 3", "Dry Click 4", "Dry Snare 5", "Dry Snare 6", "Dry Snare 7", "Dry Snare8a", "Dry Snare8b", "Dry Snare8c",
+                "Wet Snare 1", "Wet Snare 2", "Wet Snare 3", "Wet Snare 4", "Wet Snare 5", "Wet Snare 6", "Snap`nSnare", "Dance Snare",
+                "AnalogSnare", "Synth Snare", "BrushSnareA", "BrushSnareB", "BrushSnareC", "Brush Sweep", "Dry 12\" Tom", "Dry 16\" Tom",
+                "Room Tom 1", "Room Tom 2", "Brushed Tom", "Electro Tom", "HihatA shut", "HihatA 1/3", "HihatA 2/3", "HihatA open",
+                "HihatAstomp", "HihatB shut", "HihatB 1/3", "HihatB 2/3", "HihatB open", "HihatBstomp", "Mallet Roll", "16\" Crash 1",
+                "16\" Choke 1", "16\" Crash 2", "19\" Pang", "Ride Ping", "Ride Bell", "Springy", "Cowbell", "Side Stick",
+                "Tamborine", "Finger Snap", "Hand Claps", "Noise Hat A", "Noise Hat B", "Noise Hat C", "Noise Burst", "Big Thwack",
+                "White Noise", "Big Rasp", "Big Hammer", "Metal Stack", "Stilleto", "Pipe", "Clank", "Lazer Hit",
+                "Sonic Crack", "RapScratch1", "RapScratch2", "Syn Scratch", "Hand Drum", "Analog Tick", "Vox Eek !", "HypeRideCym",
+                "Temple Blok", "Agogo Bell", "Triangle", "Tringl Mute", "Mambo Open", "Mambo Closd", "Campana Opn", "Campana Hel",
+                "Cha Cha Opn", "Cha Cha Cls", "Cabasa Frnt", "Cabasa Back", "Cabasa Roll", "Wood Block", "Claves", "Guiro Down",
+                "Guiro Up", "Shekere Net", "ShekereSnap", "Shaker Back", "Shaker Frnt", "Timbale 1a", "Timbale 1b", "Timbale 1c",
+                "Timbale 2a", "Timbale 2b", "Timbale 2c", "Tumba Tone", "Tumba Rim", "Quinto Tone", "QuintoSlapO", "QuintoSlapC",
+                "Quinto Tip", "Quinto Heel", "Hembra Tone", "Hembra Slap", "Macho Tip L", "Macho Tip R", "Macho Rim", "Macho Tone",
+                "Macho Slap", "Marimba", "Celeste", "Kick Space", "DarkK-Space", "Snare Space", "DarkSnSpace", "Synth Bass",
+                "SE Bass", "Filter Bass", "Saw Bass", "WooferPulse", "Sine Wave", "Tri Wave", "Square Wave", "Sawtooth",
+                "Oct 1 Sine", "Oct 2 All", "Oct 3 All", "Oct 4 All", "Oct 5 All", "Oct 6 All", "Oct 7 All", "Oct 2 Odd",
+                "Oct 3 Odd", "Oct 4 Odd", "Oct 5 Odd", "Oct 6 Odd", "Oct 7 Odd", "Oct 2 Even", "Oct 3 Even", "Oct 4 Even",
+                "Oct 5 Even", "Oct 6 Even", "Oct 7 Even", "Low Odds", "Low Evens", "FourOctaves", "Pulse 33%", "Pulse 25%",
+                "Pulse 10%", "SawOddGone", "Ramp", "RampEveOnly", "Buzzoon", "Brassy Wave", "Reedy Buzz", "Growl Wave",
+                "HarpsiWave", "Fuzzy Gruzz", "Power 5ths", "Filter Saw", "Moog Lead", "Synth Cyc 1", "Synth Cyc 2", "Synth Cyc 3",
+                "Bite Cyc", "Buzzy Wave", "Metlphone 1", "Metlphone 2", "Metlphone 3", "Duck Cyc 1", "Duck Cyc 2", "Wind Cyc 1",
+                "Wind Cyc 2", "Wind Cyc 3", "Wind Cyc 4", "Organ Cycle", "Soft Bell", "Swirly", "Tack Attack", "ShimmerWave",
+                "B3 SE", "Mild Tone", "Piper", "Ah Wave", "Vocal Wave", "Fuzzy Clav", "Electrhode", "Whine 1",
+                "Whine 2", "Metal Drone", "Silver Race", "MetalAttack", "Ice Bell", "Bronze Age", "Iron Plate", "Aluminum",
+                "Lead Beam", "SteelXtract", "WinterGlass", "TwnBellWash", "Tubular SE" ]

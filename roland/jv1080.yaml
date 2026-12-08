@@ -1,0 +1,1355 @@
+# Roland JV-1080 64 Voice Synthesizer Module
+#
+# Written from the JV-1080 Owner's Manual (Roland's PDF): Roland Exclusive Messages (pp. 130-131),
+# the MIDI Implementation, Version 1.00, July 9 1994 (parameter address map and tables *1-1 to
+# *1-4-2, pp. 150-155), the EFX type list (p. 84) and the SYS-EXC MIDI settings (p. 67). No JV-1080
+# has been connected yet: nothing here is checked on a unit, and there are no captures in fixtures/.
+#
+# What the manual says about talking to it:
+#   - Roland type IV exclusive, model ID 6AH, 4-byte addresses and sizes of 7 bits each. Device ID =
+#     the Unit Number - 1 (17-32, factory 17: 10H). Rx.Exc must be On for it to take exclusives, and
+#     Exclusive Protect (Utility / Write Protect, p. 72) Off for DT1s to write user memory.
+#   - One-way transfer only (RQ1 and DT1, no handshake), more than 20 ms between data sets, at most
+#     256 bytes in a DT1. It answers RQ1 for any block in the map, user memory included.
+#   - Data bytes go as they are, one parameter per address, except the values marked # in the tables
+#     (patch number, wave number, default tempo): 8 bits in the low nibbles of 2 bytes, high first.
+#   - Patch mode plays the temporary patch at 03 00 00 00; Performance mode the temporary performance
+#     at 01 00 00 00, whose parts' patches are at 02 0n 00 00 and whose part 10 rhythm set is at
+#     02 09 00 00. The app switches the panel mode (system common 00 00 00 00) to Patch before it
+#     sends or reads a patch, and to Performance for a performance.
+#
+# To check on a unit:
+#   - Everything above. A record is asked for with one RQ1 from its first block to the end of its last
+#     (a patch: 03 00 00 00, size 00 00 17 01); p. 150 says a request must stay within a start address
+#     in its table, so the unit should answer with a DT1 per block, gaps skipped. If it answers only the
+#     first block, records need asking for a block at a time.
+#   - The velocity sensitivities (0-125) are printed "-50 - +200": shown as value x 2 - 50, which puts
+#     0 at 25. The panel's readings may differ.
+#   - EFX parameters 1-12 by EFX type follow the EFX Parameters table (pp. 114-121): its rows in
+#     order are parameters 1 to 12. The manual gives each one's displayed range and steps (pp. 84-99)
+#     but not its byte values, so these are inferred, values counted from 0:
+#       - lists whose counts the steps give: rates 0.05-10 Hz, the phaser's Manual 100-8000 Hz and
+#         predelays 0-100 ms (126 values each), delays 0-500 ms (127), tap delays 200-1000 ms then
+#         10 note lengths (126), Time Control Delay 200-1000 ms (121), HF Damp (18), cutoff (17);
+#       - gains 0-30 for -15..+15 dB, pans 0-127 for L64-63R, feedback 0-98 for -98..+98 % in 2 %
+#         steps, coarse pitch 0-36 for -24..+12, Pitch Shift Mode and Band Width from 1;
+#       - guessed steps: Effect Balance D100:0E-D0:100E and Level Balance A100:0B-A0:100B as 0-100,
+#         phase 0-180 in 2s (0-90), fine pitch -100..+100 in 2s (0-100), gate time 5-500 ms in 5s
+#         (0-99), depth deviation -20..+20 as 0-40;
+#       - Step Flanger's Step Rate (0.05-10 Hz and 10 note lengths, 136 settings) can't fit a byte
+#         as listed, so it's a plain number.
+#     p. 121 refers type 40 (CHORUS/FLANGER) to CHORUS->DELAY, taken as CHORUS->FLANGER, whose
+#     settings its name matches. The Stereo-EQ's peaking frequencies are read as the HF Damp list
+#     (p. 114 prints 6000 Hz for its 6300). The performance common prints EFX parameter 1 as 32-127,
+#     taken as 0-127 like the rest.
+#     Whether the unit resets parameters 1-12 to the new type's own when EFX Type changes by DT1
+#     (the app keeps the bytes it has, and edits send one DT1 per setting).
+#   - Wave names (tones and rhythm notes) come from the Waveform List (pp. 122-123: INT-A 1-255,
+#     INT-B 1-193), shown while the wave group is INT. The manual doesn't print which wave group ID
+#     picks which list; 1 = INT-A and 2 = INT-B is a reading (expansion boards are numbered from 1).
+#     PCM card and expansion board waves show as numbers. Printed spellings are kept (INT-B 160
+#     "REV DrySick", 164 "REV Clve").
+#   - The patch common lists Patch Control Source 2 and 3 only (3A, 3B); there is no source 1.
+#   - Writing user memory (Send bank) needs Exclusive Protect Off; nothing here stores to memory.
+#   - Rhythm sets: the temporary one is performance part 10's, heard on that part's channel, and only
+#     in Performance mode; the app doesn't switch modes for it.
+#   - Defaults (a new patch) are neutral values chosen here (centred depths and pans, levels 127,
+#     velocity range 1-127, key range C-1-G9), not the unit's INITIALIZE values.
+
+schema: patchscribe/device/v0
+id: roland.jv1080
+manufacturer: Roland
+model: JV-1080
+status: experimental
+authors: [ "Jeff Boone" ]
+docs: [ "JV-1080 Owner's Manual: Roland Exclusive Messages (pp. 130-131), MIDI Implementation Version 1.00 (pp. 150-155), EFX types (p. 84), System (p. 67)" ]
+editor: cards
+
+midi:
+  device_id:
+    name: Unit Number
+    default: 0x10              # shown as 17, the factory unit number (System / SYS-EXC MIDI)
+    range: [0x10, 0x1F]        # Unit # 17-32
+    display: "value + 1"
+  identify: { area: system }   # an RQ1 for the system common, answered on the unit number
+  timing:
+    bytes_per_second: 3125
+    gap_after_message_ms: 20   # one-way transfer: more than 20 ms between data sets (p. 131)
+    gap_after_bulk_ms: 50
+
+addressing:
+  address_bytes: 4
+  address_bits: 7
+  max_data_per_message: 256    # Roland limits a DT1 to 256 bytes (p. 131)
+
+messages:
+  request:  "F0 41 {dev} 6A 11 {address} {size} {checksum:roland(address, size)} F7"   # RQ1
+  data_set: "F0 41 {dev} 6A 12 {address} {data} {checksum:roland(address, data)} F7"   # DT1
+  # Panel mode is the system common's first byte (00 00 00 00): 0 Performance, 1 Patch, 2 GM. The
+  # address bytes are all 0, so the checksum sums the mode alone.
+  mode_change: "F0 41 {dev} 6A 12 00 00 00 00 {mode} {checksum:roland(mode)} F7"
+
+# A record is its blocks end to end. The patch's tones are 129 bytes (00 00 - 01 00), 2 address
+# blocks apart; the rhythm set's notes are keys 35-98 at 23 00 - 62 00.
+areas:
+  system:
+    address: 00 00 00 00
+    size: 244
+    blocks:
+      - { at: "00 00", size: 40 }                                # system common
+      - { at: "10 00", size: 12, count: 17, stride: "01 00" }    # scale tunes: parts 1-16, then patch mode
+  performance_temp:
+    address: 01 00 00 00
+    size: 368
+    blocks: &performance_blocks
+      - { at: "00 00", size: 64 }
+      - { at: "10 00", size: 19, count: 16, stride: "01 00" }
+  rhythm_temp:                 # performance part 10's rhythm set
+    address: 02 09 00 00
+    size: 3724
+    blocks: &rhythm_blocks
+      - { at: "00 00", size: 12 }
+      - { at: "23 00", size: 58, count: 64, stride: "01 00" }
+  patch_temp:                  # patch mode's temporary patch
+    address: 03 00 00 00
+    size: 588
+    blocks: &patch_blocks
+      - { at: "00 00", size: 72 }
+      - { at: "10 00", size: 129, count: 4, stride: "02 00" }
+  performance_memory:          # USER:01-32
+    address: 10 00 00 00
+    size: 368
+    count: 32
+    stride: 00 01 00 00
+    blocks: *performance_blocks
+  rhythm_memory:               # USER:1-2
+    address: 10 40 00 00
+    size: 3724
+    count: 2
+    stride: 00 01 00 00
+    blocks: *rhythm_blocks
+  patch_memory:                # USER:001-128
+    address: 11 00 00 00
+    size: 588
+    count: 128
+    stride: 00 01 00 00
+    blocks: *patch_blocks
+
+patches:
+  patch:
+    label: Patch
+    size: 588
+    name: { offset: 0, length: 12, charset: ascii, param: "03 00 00 00" }
+    area: patch_temp
+    modes: { send: 1, request: 1, param: 1 }   # Patch mode plays the temporary patch
+    plays_on: [ "system:patch_rx_channel" ]
+    param_message: data_set
+    param_base: "03 00 00 00"
+    parameters:
+      - section: Common
+        parameters:
+          - { id: "efx.type", name: "EFX Type", widget: menu, offset: 12, range: [0, 39], param: 12, enum: efx_type, group: "EFX" }
+          - { id: "efx.params", name: "EFX Parameters", offset: 13, length: 12, raw: true, union: efx_patch, union_on: "efx.type", group: "EFX" }
+          - { id: "efx.output", name: "EFX Output Assign", offset: 25, range: [0, 2], param: 25, enum: efx_out, group: "EFX" }
+          - { id: "efx.level", name: "EFX Output Level", offset: 26, range: [0, 127], param: 26, default: 127, group: "EFX" }
+          - { id: "efx.chorus_send", name: "EFX Chorus Send Level", offset: 27, range: [0, 127], param: 27, group: "EFX" }
+          - { id: "efx.reverb_send", name: "EFX Reverb Send Level", offset: 28, range: [0, 127], param: 28, group: "EFX" }
+          - { id: "efx.ctl1.source", name: "EFX Control Source 1", offset: 29, range: [0, 10], param: 29, enum: ctl_src11, group: "EFX Control" }
+          - { id: "efx.ctl1.depth", name: "EFX Control Depth 1", offset: 30, range: [0, 126], param: 30, display: "signed(value - 63)", default: 63, group: "EFX Control" }
+          - { id: "efx.ctl2.source", name: "EFX Control Source 2", offset: 31, range: [0, 10], param: 31, enum: ctl_src11, group: "EFX Control" }
+          - { id: "efx.ctl2.depth", name: "EFX Control Depth 2", offset: 32, range: [0, 126], param: 32, display: "signed(value - 63)", default: 63, group: "EFX Control" }
+          - { id: "chorus.level", name: "Chorus Level", offset: 33, range: [0, 127], param: 33, group: "Chorus" }
+          - { id: "chorus.rate", name: "Chorus Rate", offset: 34, range: [0, 127], param: 34, group: "Chorus" }
+          - { id: "chorus.depth", name: "Chorus Depth", offset: 35, range: [0, 127], param: 35, group: "Chorus" }
+          - { id: "chorus.pre_delay", name: "Chorus Pre Delay", offset: 36, range: [0, 127], param: 36, group: "Chorus" }
+          - { id: "chorus.feedback", name: "Chorus Feedback", offset: 37, range: [0, 127], param: 37, group: "Chorus" }
+          - { id: "chorus.output", name: "Chorus Output Assign", offset: 38, range: [0, 2], param: 38, enum: chorus_out, group: "Chorus" }
+          - { id: "reverb.type", name: "Reverb Type", offset: 39, range: [0, 7], param: 39, enum: reverb_type, group: "Reverb" }
+          - { id: "reverb.level", name: "Reverb Level", offset: 40, range: [0, 127], param: 40, group: "Reverb" }
+          - { id: "reverb.time", name: "Reverb Time", offset: 41, range: [0, 127], param: 41, group: "Reverb" }
+          - { id: "reverb.hf_damp", name: "Reverb HF Damp", offset: 42, range: [0, 17], param: 42, enum: hf_damp, default: 17, group: "Reverb" }
+          - { id: "reverb.feedback", name: "Reverb Feedback", offset: 43, range: [0, 127], param: 43, group: "Reverb" }
+          - { id: "tempo", name: "Default Tempo", offset: 44, word: nib2, range: [20, 250], param: 44, default: 120, group: "Patch" }
+          - { id: "level", name: "Patch Level", offset: 46, range: [0, 127], param: 46, default: 127, group: "Patch" }
+          - { id: "pan", name: "Patch Pan", offset: 47, range: [0, 127], param: 47, display: "pan_lr(value - 64)", default: 64, group: "Patch" }
+          - { id: "analog_feel", name: "Analog Feel Depth", offset: 48, range: [0, 127], param: 48, group: "Patch" }
+          - { id: "octave_shift", name: "Octave Shift", offset: 65, range: [0, 6], param: 65, display: "signed(value - 3)", default: 3, group: "Patch" }
+          - { id: "stretch_tune", name: "Stretch Tune Depth", offset: 66, range: [0, 3], param: 66, enum: ["Off", "1", "2", "3"], group: "Patch" }
+          - { id: "voice_priority", name: "Voice Priority", offset: 67, range: [0, 1], param: 67, enum: ["Last", "Loudest"], group: "Patch" }
+          - { id: "velocity_range_sw", name: "Velocity Range Switch", offset: 64, range: [0, 1], param: 64, enum: off_on, group: "Patch" }
+          - { id: "bend_up", name: "Bender Range Up", offset: 49, range: [0, 12], param: 49, default: 2, group: "Play" }
+          - { id: "bend_down", name: "Bender Range Down", offset: 50, range: [0, 48], param: 50, display: "0 - value", default: 2, group: "Play" }
+          - { id: "key_assign", name: "Key Assign Mode", offset: 51, range: [0, 1], param: 51, enum: ["Poly", "Solo"], group: "Play" }
+          - { id: "solo_legato", name: "Solo Legato", offset: 52, range: [0, 1], param: 52, enum: off_on, group: "Play" }
+          - { id: "porta.switch", name: "Portamento Switch", offset: 53, range: [0, 1], param: 53, enum: off_on, group: "Portamento" }
+          - { id: "porta.mode", name: "Portamento Mode", offset: 54, range: [0, 1], param: 54, enum: ["Normal", "Legato"], group: "Portamento" }
+          - { id: "porta.type", name: "Portamento Type", offset: 55, range: [0, 1], param: 55, enum: ["Rate", "Time"], group: "Portamento" }
+          - { id: "porta.start", name: "Portamento Start", offset: 56, range: [0, 1], param: 56, enum: ["Pitch", "Note"], group: "Portamento" }
+          - { id: "porta.time", name: "Portamento Time", offset: 57, range: [0, 127], param: 57, group: "Portamento" }
+          - { id: "ctl2.source", name: "Patch Control Source 2", offset: 58, range: [0, 15], param: 58, enum: ctl_src16, group: "Controls" }
+          - { id: "ctl3.source", name: "Patch Control Source 3", offset: 59, range: [0, 15], param: 59, enum: ctl_src16, group: "Controls" }
+          - { id: "efx.hold_peak", name: "EFX Control Hold/Peak", offset: 60, range: [0, 2], param: 60, enum: hold_peak, group: "Controls" }
+          - { id: "ctl1.hold_peak", name: "Control 1 Hold/Peak", offset: 61, range: [0, 2], param: 61, enum: hold_peak, group: "Controls" }
+          - { id: "ctl2.hold_peak", name: "Control 2 Hold/Peak", offset: 62, range: [0, 2], param: 62, enum: hold_peak, group: "Controls" }
+          - { id: "ctl3.hold_peak", name: "Control 3 Hold/Peak", offset: 63, range: [0, 2], param: 63, enum: hold_peak, group: "Controls" }
+          - { id: "structure12", name: "Structure Type 1&2", offset: 68, range: [0, 9], param: 68, display: "value + 1", group: "Structure" }
+          - { id: "booster12", name: "Booster Level 1&2", offset: 69, range: [0, 3], param: 69, enum: ["0", "+6", "+12", "+18"], group: "Structure" }
+          - { id: "structure34", name: "Structure Type 3&4", offset: 70, range: [0, 9], param: 70, display: "value + 1", group: "Structure" }
+          - { id: "booster34", name: "Booster Level 3&4", offset: 71, range: [0, 3], param: 71, enum: ["0", "+6", "+12", "+18"], group: "Structure" }
+      - repeat: { as: tone, from: 1, count: 4, stride: 129, base: 72 }
+        section: "Tone {tone}"
+        caption: { row: "T{tone}", title: "Tone {tone}", column: Tone }
+        table: [switch, wave.group, wave.number, tvf.cutoff, tva.level, pan]
+        param_base: "03 00 10 00"    # tone n at 03 00 (10 + 2(n-1)) 00
+        param_stride: "00 00 02 00"
+        envelope: { shape: segments, rates: [aenv.t1, aenv.t2, aenv.t3, aenv.t4], levels: ["0", aenv.l1, aenv.l2, aenv.l3, "0"] }
+        parameters:
+          - { id: "switch", name: "Tone Switch", offset: 0, range: [0, 1], param: 0, enum: off_on, default: 1, group: "Wave" }
+          - { id: "wave.group", name: "Wave Group", offset: 1, range: [0, 2], param: 1, enum: wave_group, group: "Wave" }
+          - { id: "wave.group_id", name: "Wave Group ID", offset: 2, range: [0, 127], param: 2, menu: { by: wave.group, when: 0, names: int_group, read: name }, group: "Wave" }
+          - { id: "wave.number", name: "Wave Number", offset: 3, word: nib2, range: [0, 254], param: 3, display: "value + 1", menu: [ { by: [wave.group, wave.group_id], when: [0, 1], names: int_a_waves, read: name }, { by: [wave.group, wave.group_id], when: [0, 2], names: int_b_waves, read: name } ], group: "Wave" }
+          - { id: "wave.gain", name: "Wave Gain", offset: 5, range: [0, 3], param: 5, enum: ["-6 dB", "0 dB", "+6 dB", "+12 dB"], default: 1, group: "Wave" }
+          - { id: "fxm.switch", name: "FXM Switch", offset: 6, range: [0, 1], param: 6, enum: off_on, group: "FXM" }
+          - { id: "fxm.color", name: "FXM Color", offset: 7, range: [0, 3], param: 7, display: "value + 1", group: "FXM" }
+          - { id: "fxm.depth", name: "FXM Depth", offset: 8, range: [0, 15], param: 8, display: "value + 1", group: "FXM" }
+          - { id: "delay.mode", name: "Tone Delay Mode", offset: 9, range: [0, 6], param: 9, enum: ["Normal", "Hold", "Key-Interval", "Clock-Sync", "Tap-Sync", "Key-Off-Normal", "Key-Off-Decay"], group: "Tone Delay" }
+          - { id: "delay.time", name: "Tone Delay Time", offset: 10, range: [0, 127], param: 10, group: "Tone Delay" }
+          - { id: "vel.xfade", name: "Velocity Cross Fade Depth", offset: 11, range: [0, 127], param: 11, group: "Range" }
+          - { id: "vel.lower", name: "Velocity Range Lower", offset: 12, range: [1, 127], param: 12, group: "Range" }
+          - { id: "vel.upper", name: "Velocity Range Upper", offset: 13, range: [1, 127], param: 13, default: 127, group: "Range" }
+          - { id: "key.lower", name: "Key Range Lower", offset: 14, range: [0, 127], param: 14, display: "note(value)", group: "Range" }
+          - { id: "key.upper", name: "Key Range Upper", offset: 15, range: [0, 127], param: 15, display: "note(value)", default: 127, group: "Range" }
+          - { id: "rx.redamper", name: "Redamper Control Switch", offset: 16, range: [0, 1], param: 16, enum: off_on, group: "Receive" }
+          - { id: "rx.volume", name: "Volume Control Switch", offset: 17, range: [0, 1], param: 17, enum: off_on, default: 1, group: "Receive" }
+          - { id: "rx.hold1", name: "Hold-1 Control Switch", offset: 18, range: [0, 1], param: 18, enum: off_on, default: 1, group: "Receive" }
+          - { id: "rx.bender", name: "Bender Control Switch", offset: 19, range: [0, 1], param: 19, enum: off_on, default: 1, group: "Receive" }
+          - { id: "rx.pan", name: "Pan Control Switch", offset: 20, range: [0, 2], param: 20, enum: ["Off", "Continuous", "Key-On"], default: 1, group: "Receive" }
+          - { id: "ctrl1.dest1", name: "Controller 1 Destination 1", label: "Dest 1", offset: 21, range: [0, 18], param: 21, enum: ctl_dest, group: "Controller 1" }
+          - { id: "ctrl1.depth1", name: "Controller 1 Depth 1", label: "Depth 1", offset: 22, range: [0, 126], param: 22, display: "signed(value - 63)", default: 63, group: "Controller 1" }
+          - { id: "ctrl1.dest2", name: "Controller 1 Destination 2", label: "Dest 2", offset: 23, range: [0, 18], param: 23, enum: ctl_dest, group: "Controller 1" }
+          - { id: "ctrl1.depth2", name: "Controller 1 Depth 2", label: "Depth 2", offset: 24, range: [0, 126], param: 24, display: "signed(value - 63)", default: 63, group: "Controller 1" }
+          - { id: "ctrl1.dest3", name: "Controller 1 Destination 3", label: "Dest 3", offset: 25, range: [0, 18], param: 25, enum: ctl_dest, group: "Controller 1" }
+          - { id: "ctrl1.depth3", name: "Controller 1 Depth 3", label: "Depth 3", offset: 26, range: [0, 126], param: 26, display: "signed(value - 63)", default: 63, group: "Controller 1" }
+          - { id: "ctrl1.dest4", name: "Controller 1 Destination 4", label: "Dest 4", offset: 27, range: [0, 18], param: 27, enum: ctl_dest, group: "Controller 1" }
+          - { id: "ctrl1.depth4", name: "Controller 1 Depth 4", label: "Depth 4", offset: 28, range: [0, 126], param: 28, display: "signed(value - 63)", default: 63, group: "Controller 1" }
+          - { id: "ctrl2.dest1", name: "Controller 2 Destination 1", label: "Dest 1", offset: 29, range: [0, 18], param: 29, enum: ctl_dest, group: "Controller 2" }
+          - { id: "ctrl2.depth1", name: "Controller 2 Depth 1", label: "Depth 1", offset: 30, range: [0, 126], param: 30, display: "signed(value - 63)", default: 63, group: "Controller 2" }
+          - { id: "ctrl2.dest2", name: "Controller 2 Destination 2", label: "Dest 2", offset: 31, range: [0, 18], param: 31, enum: ctl_dest, group: "Controller 2" }
+          - { id: "ctrl2.depth2", name: "Controller 2 Depth 2", label: "Depth 2", offset: 32, range: [0, 126], param: 32, display: "signed(value - 63)", default: 63, group: "Controller 2" }
+          - { id: "ctrl2.dest3", name: "Controller 2 Destination 3", label: "Dest 3", offset: 33, range: [0, 18], param: 33, enum: ctl_dest, group: "Controller 2" }
+          - { id: "ctrl2.depth3", name: "Controller 2 Depth 3", label: "Depth 3", offset: 34, range: [0, 126], param: 34, display: "signed(value - 63)", default: 63, group: "Controller 2" }
+          - { id: "ctrl2.dest4", name: "Controller 2 Destination 4", label: "Dest 4", offset: 35, range: [0, 18], param: 35, enum: ctl_dest, group: "Controller 2" }
+          - { id: "ctrl2.depth4", name: "Controller 2 Depth 4", label: "Depth 4", offset: 36, range: [0, 126], param: 36, display: "signed(value - 63)", default: 63, group: "Controller 2" }
+          - { id: "ctrl3.dest1", name: "Controller 3 Destination 1", label: "Dest 1", offset: 37, range: [0, 18], param: 37, enum: ctl_dest, group: "Controller 3" }
+          - { id: "ctrl3.depth1", name: "Controller 3 Depth 1", label: "Depth 1", offset: 38, range: [0, 126], param: 38, display: "signed(value - 63)", default: 63, group: "Controller 3" }
+          - { id: "ctrl3.dest2", name: "Controller 3 Destination 2", label: "Dest 2", offset: 39, range: [0, 18], param: 39, enum: ctl_dest, group: "Controller 3" }
+          - { id: "ctrl3.depth2", name: "Controller 3 Depth 2", label: "Depth 2", offset: 40, range: [0, 126], param: 40, display: "signed(value - 63)", default: 63, group: "Controller 3" }
+          - { id: "ctrl3.dest3", name: "Controller 3 Destination 3", label: "Dest 3", offset: 41, range: [0, 18], param: 41, enum: ctl_dest, group: "Controller 3" }
+          - { id: "ctrl3.depth3", name: "Controller 3 Depth 3", label: "Depth 3", offset: 42, range: [0, 126], param: 42, display: "signed(value - 63)", default: 63, group: "Controller 3" }
+          - { id: "ctrl3.dest4", name: "Controller 3 Destination 4", label: "Dest 4", offset: 43, range: [0, 18], param: 43, enum: ctl_dest, group: "Controller 3" }
+          - { id: "ctrl3.depth4", name: "Controller 3 Depth 4", label: "Depth 4", offset: 44, range: [0, 126], param: 44, display: "signed(value - 63)", default: 63, group: "Controller 3" }
+          - { id: "lfo1.wave", name: "LFO 1 Waveform", offset: 45, range: [0, 7], param: 45, enum: lfo_wave, group: "LFO 1" }
+          - { id: "lfo1.key_trigger", name: "LFO 1 Key Trigger", offset: 46, range: [0, 1], param: 46, enum: off_on, group: "LFO 1" }
+          - { id: "lfo1.rate", name: "LFO 1 Rate", offset: 47, range: [0, 127], param: 47, default: 64, group: "LFO 1" }
+          - { id: "lfo1.offset", name: "LFO 1 Level Offset", offset: 48, range: [0, 4], param: 48, enum: lfo_offset, default: 2, group: "LFO 1" }
+          - { id: "lfo1.delay", name: "LFO 1 Delay Time", offset: 49, range: [0, 127], param: 49, group: "LFO 1" }
+          - { id: "lfo1.fade_mode", name: "LFO 1 Fade Mode", offset: 50, range: [0, 3], param: 50, enum: lfo_fade, group: "LFO 1" }
+          - { id: "lfo1.fade_time", name: "LFO 1 Fade Time", offset: 51, range: [0, 127], param: 51, group: "LFO 1" }
+          - { id: "lfo1.sync", name: "LFO 1 External Sync", offset: 52, range: [0, 2], param: 52, enum: lfo_sync, group: "LFO 1" }
+          - { id: "lfo2.wave", name: "LFO 2 Waveform", offset: 53, range: [0, 7], param: 53, enum: lfo_wave, group: "LFO 2" }
+          - { id: "lfo2.key_trigger", name: "LFO 2 Key Trigger", offset: 54, range: [0, 1], param: 54, enum: off_on, group: "LFO 2" }
+          - { id: "lfo2.rate", name: "LFO 2 Rate", offset: 55, range: [0, 127], param: 55, default: 64, group: "LFO 2" }
+          - { id: "lfo2.offset", name: "LFO 2 Level Offset", offset: 56, range: [0, 4], param: 56, enum: lfo_offset, default: 2, group: "LFO 2" }
+          - { id: "lfo2.delay", name: "LFO 2 Delay Time", offset: 57, range: [0, 127], param: 57, group: "LFO 2" }
+          - { id: "lfo2.fade_mode", name: "LFO 2 Fade Mode", offset: 58, range: [0, 3], param: 58, enum: lfo_fade, group: "LFO 2" }
+          - { id: "lfo2.fade_time", name: "LFO 2 Fade Time", offset: 59, range: [0, 127], param: 59, group: "LFO 2" }
+          - { id: "lfo2.sync", name: "LFO 2 External Sync", offset: 60, range: [0, 2], param: 60, enum: lfo_sync, group: "LFO 2" }
+          - { id: "pitch.coarse", name: "Coarse Tune", offset: 61, range: [0, 96], param: 61, display: "signed(value - 48)", default: 48, group: "Pitch" }
+          - { id: "pitch.fine", name: "Fine Tune", offset: 62, range: [0, 100], param: 62, display: "signed(value - 50)", default: 50, group: "Pitch" }
+          - { id: "pitch.random", name: "Random Pitch Depth", offset: 63, range: [0, 30], param: 63, enum: random_pitch, group: "Pitch" }
+          - { id: "pitch.keyfollow", name: "Pitch Keyfollow", offset: 64, range: [0, 15], param: 64, enum: kf16, default: 12, group: "Pitch" }
+          - { id: "pitch.lfo1", name: "Pitch LFO 1 Depth", offset: 78, range: [0, 126], param: 78, display: "signed(value - 63)", default: 63, group: "Pitch" }
+          - { id: "pitch.lfo2", name: "Pitch LFO 2 Depth", offset: 79, range: [0, 126], param: 79, display: "signed(value - 63)", default: 63, group: "Pitch" }
+          - { id: "penv.depth", name: "P-ENV Depth", offset: 65, range: [0, 24], param: 65, display: "signed(value - 12)", default: 12, group: "P-ENV" }
+          - { id: "penv.velo_sens", name: "P-ENV Velocity Sensitivity", offset: 66, range: [0, 125], param: 66, display: "value * 2 - 50", default: 25, group: "P-ENV" }
+          - { id: "penv.velo_t1", name: "P-ENV Velocity Time 1 Sensitivity", offset: 67, range: [0, 14], param: 67, enum: sens14, default: 7, group: "P-ENV" }
+          - { id: "penv.velo_t4", name: "P-ENV Velocity Time 4 Sensitivity", offset: 68, range: [0, 14], param: 68, enum: sens14, default: 7, group: "P-ENV" }
+          - { id: "penv.time_kf", name: "P-ENV Time Keyfollow", offset: 69, range: [0, 14], param: 69, enum: sens14, default: 7, group: "P-ENV" }
+          - { id: "penv.t1", name: "P-ENV Time 1", label: "T1", offset: 70, range: [0, 127], param: 70, group: "P-ENV" }
+          - { id: "penv.t2", name: "P-ENV Time 2", label: "T2", offset: 71, range: [0, 127], param: 71, group: "P-ENV" }
+          - { id: "penv.t3", name: "P-ENV Time 3", label: "T3", offset: 72, range: [0, 127], param: 72, group: "P-ENV" }
+          - { id: "penv.t4", name: "P-ENV Time 4", label: "T4", offset: 73, range: [0, 127], param: 73, group: "P-ENV" }
+          - { id: "penv.l1", name: "P-ENV Level 1", label: "L1", offset: 74, range: [0, 126], param: 74, display: "signed(value - 63)", default: 63, group: "P-ENV" }
+          - { id: "penv.l2", name: "P-ENV Level 2", label: "L2", offset: 75, range: [0, 126], param: 75, display: "signed(value - 63)", default: 63, group: "P-ENV" }
+          - { id: "penv.l3", name: "P-ENV Level 3", label: "L3", offset: 76, range: [0, 126], param: 76, display: "signed(value - 63)", default: 63, group: "P-ENV" }
+          - { id: "penv.l4", name: "P-ENV Level 4", label: "L4", offset: 77, range: [0, 126], param: 77, display: "signed(value - 63)", default: 63, group: "P-ENV" }
+          - { id: "tvf.type", name: "Filter Type", offset: 80, range: [0, 4], param: 80, enum: filter_type, default: 1, group: "Filter" }
+          - { id: "tvf.cutoff", name: "Cutoff Frequency", offset: 81, range: [0, 127], param: 81, default: 127, group: "Filter" }
+          - { id: "tvf.keyfollow", name: "Cutoff Keyfollow", offset: 82, range: [0, 15], param: 82, enum: kf16, default: 5, group: "Filter" }
+          - { id: "tvf.resonance", name: "Resonance", offset: 83, range: [0, 127], param: 83, group: "Filter" }
+          - { id: "tvf.res_velo_sens", name: "Resonance Velocity Sensitivity", offset: 84, range: [0, 125], param: 84, display: "value * 2 - 50", default: 25, group: "Filter" }
+          - { id: "tvf.lfo1", name: "Filter LFO 1 Depth", offset: 99, range: [0, 126], param: 99, display: "signed(value - 63)", default: 63, group: "Filter" }
+          - { id: "tvf.lfo2", name: "Filter LFO 2 Depth", offset: 100, range: [0, 126], param: 100, display: "signed(value - 63)", default: 63, group: "Filter" }
+          - { id: "fenv.depth", name: "F-ENV Depth", offset: 85, range: [0, 126], param: 85, display: "signed(value - 63)", default: 63, group: "F-ENV" }
+          - { id: "fenv.velo_curve", name: "F-ENV Velocity Curve", offset: 86, range: [0, 6], param: 86, display: "value + 1", group: "F-ENV" }
+          - { id: "fenv.velo_sens", name: "F-ENV Velocity Sensitivity", offset: 87, range: [0, 125], param: 87, display: "value * 2 - 50", default: 25, group: "F-ENV" }
+          - { id: "fenv.velo_t1", name: "F-ENV Velocity Time 1 Sensitivity", offset: 88, range: [0, 14], param: 88, enum: sens14, default: 7, group: "F-ENV" }
+          - { id: "fenv.velo_t4", name: "F-ENV Velocity Time 4 Sensitivity", offset: 89, range: [0, 14], param: 89, enum: sens14, default: 7, group: "F-ENV" }
+          - { id: "fenv.time_kf", name: "F-ENV Time Keyfollow", offset: 90, range: [0, 14], param: 90, enum: sens14, default: 7, group: "F-ENV" }
+          - { id: "fenv.t1", name: "F-ENV Time 1", label: "T1", offset: 91, range: [0, 127], param: 91, group: "F-ENV" }
+          - { id: "fenv.t2", name: "F-ENV Time 2", label: "T2", offset: 92, range: [0, 127], param: 92, group: "F-ENV" }
+          - { id: "fenv.t3", name: "F-ENV Time 3", label: "T3", offset: 93, range: [0, 127], param: 93, group: "F-ENV" }
+          - { id: "fenv.t4", name: "F-ENV Time 4", label: "T4", offset: 94, range: [0, 127], param: 94, group: "F-ENV" }
+          - { id: "fenv.l1", name: "F-ENV Level 1", label: "L1", offset: 95, range: [0, 127], param: 95, group: "F-ENV" }
+          - { id: "fenv.l2", name: "F-ENV Level 2", label: "L2", offset: 96, range: [0, 127], param: 96, group: "F-ENV" }
+          - { id: "fenv.l3", name: "F-ENV Level 3", label: "L3", offset: 97, range: [0, 127], param: 97, group: "F-ENV" }
+          - { id: "fenv.l4", name: "F-ENV Level 4", label: "L4", offset: 98, range: [0, 127], param: 98, group: "F-ENV" }
+          - { id: "tva.level", name: "Tone Level", offset: 101, range: [0, 127], param: 101, default: 127, group: "Amplifier" }
+          - { id: "tva.bias_dir", name: "Bias Direction", offset: 102, range: [0, 3], param: 102, enum: ["Lower", "Upper", "L&U", "All"], group: "Amplifier" }
+          - { id: "tva.bias_point", name: "Bias Point", offset: 103, range: [0, 127], param: 103, display: "note(value)", default: 64, group: "Amplifier" }
+          - { id: "tva.bias_level", name: "Bias Level", offset: 104, range: [0, 14], param: 104, enum: sens14, default: 7, group: "Amplifier" }
+          - { id: "tva.lfo1", name: "Amplitude LFO 1 Depth", offset: 117, range: [0, 126], param: 117, display: "signed(value - 63)", default: 63, group: "Amplifier" }
+          - { id: "tva.lfo2", name: "Amplitude LFO 2 Depth", offset: 118, range: [0, 126], param: 118, display: "signed(value - 63)", default: 63, group: "Amplifier" }
+          - { id: "aenv.velo_curve", name: "A-ENV Velocity Curve", offset: 105, range: [0, 6], param: 105, display: "value + 1", group: "A-ENV" }
+          - { id: "aenv.velo_sens", name: "A-ENV Velocity Sensitivity", offset: 106, range: [0, 125], param: 106, display: "value * 2 - 50", default: 25, group: "A-ENV" }
+          - { id: "aenv.velo_t1", name: "A-ENV Velocity Time 1 Sensitivity", offset: 107, range: [0, 14], param: 107, enum: sens14, default: 7, group: "A-ENV" }
+          - { id: "aenv.velo_t4", name: "A-ENV Velocity Time 4 Sensitivity", offset: 108, range: [0, 14], param: 108, enum: sens14, default: 7, group: "A-ENV" }
+          - { id: "aenv.time_kf", name: "A-ENV Time Keyfollow", offset: 109, range: [0, 14], param: 109, enum: sens14, default: 7, group: "A-ENV" }
+          - { id: "aenv.t1", name: "A-ENV Time 1", label: "T1", offset: 110, range: [0, 127], param: 110, group: "A-ENV" }
+          - { id: "aenv.t2", name: "A-ENV Time 2", label: "T2", offset: 111, range: [0, 127], param: 111, group: "A-ENV" }
+          - { id: "aenv.t3", name: "A-ENV Time 3", label: "T3", offset: 112, range: [0, 127], param: 112, group: "A-ENV" }
+          - { id: "aenv.t4", name: "A-ENV Time 4", label: "T4", offset: 113, range: [0, 127], param: 113, group: "A-ENV" }
+          - { id: "aenv.l1", name: "A-ENV Level 1", label: "L1", offset: 114, range: [0, 127], param: 114, default: 127, group: "A-ENV" }
+          - { id: "aenv.l2", name: "A-ENV Level 2", label: "L2", offset: 115, range: [0, 127], param: 115, default: 127, group: "A-ENV" }
+          - { id: "aenv.l3", name: "A-ENV Level 3", label: "L3", offset: 116, range: [0, 127], param: 116, default: 127, group: "A-ENV" }
+          - { id: "pan", name: "Tone Pan", offset: 119, range: [0, 127], param: 119, display: "pan_lr(value - 64)", default: 64, group: "Pan" }
+          - { id: "pan_kf", name: "Pan Keyfollow", offset: 120, range: [0, 14], param: 120, enum: sens14, default: 7, group: "Pan" }
+          - { id: "pan_random", name: "Random Pan Depth", offset: 121, range: [0, 63], param: 121, group: "Pan" }
+          - { id: "pan_alternate", name: "Alternate Pan Depth", offset: 122, range: [1, 127], param: 122, display: "pan_lr(value - 64)", default: 64, group: "Pan" }
+          - { id: "pan_lfo1", name: "Pan LFO 1 Depth", offset: 123, range: [0, 126], param: 123, display: "pan_lr(value - 63)", default: 63, group: "Pan" }
+          - { id: "pan_lfo2", name: "Pan LFO 2 Depth", offset: 124, range: [0, 126], param: 124, display: "pan_lr(value - 63)", default: 63, group: "Pan" }
+          - { id: "output", name: "Output Assign", offset: 125, range: [0, 3], param: 125, enum: tone_out, group: "Output" }
+          - { id: "output_level", name: "Output Level", offset: 126, range: [0, 127], param: 126, default: 127, group: "Output" }
+          - { id: "chorus_send", name: "Chorus Send Level", offset: 127, range: [0, 127], param: 127, group: "Output" }
+          - { id: "reverb_send", name: "Reverb Send Level", offset: 128, range: [0, 127], param: 128, group: "Output" }
+
+  performance:
+    label: Performance
+    size: 368
+    name: { offset: 0, length: 12, charset: ascii, param: "01 00 00 00" }
+    area: performance_temp
+    modes: { send: 0, request: 0, param: 0 }   # Performance mode plays the temporary performance
+    plays_on: [ "performance:part1.midi_channel", "performance:part2.midi_channel", "performance:part3.midi_channel", "performance:part4.midi_channel", "performance:part5.midi_channel", "performance:part6.midi_channel", "performance:part7.midi_channel", "performance:part8.midi_channel", "performance:part9.midi_channel", "performance:part10.midi_channel", "performance:part11.midi_channel", "performance:part12.midi_channel", "performance:part13.midi_channel", "performance:part14.midi_channel", "performance:part15.midi_channel", "performance:part16.midi_channel" ]
+    param_message: data_set
+    param_base: "01 00 00 00"
+    parameters:
+      - section: Common
+        parameters:
+          - { id: "efx.source", name: "EFX Source", offset: 12, range: [0, 15], param: 12, enum: efx_source, group: "EFX" }
+          - { id: "efx.type", name: "EFX Type", widget: menu, offset: 13, range: [0, 39], param: 13, enum: efx_type, group: "EFX" }
+          - { id: "efx.params", name: "EFX Parameters", offset: 14, length: 12, raw: true, union: efx_performance, union_on: "efx.type", group: "EFX" }
+          - { id: "efx.output", name: "EFX Output Assign", offset: 26, range: [0, 2], param: 26, enum: efx_out, group: "EFX" }
+          - { id: "efx.level", name: "EFX Output Level", offset: 27, range: [0, 127], param: 27, default: 127, group: "EFX" }
+          - { id: "efx.chorus_send", name: "EFX Chorus Send Level", offset: 28, range: [0, 127], param: 28, group: "EFX" }
+          - { id: "efx.reverb_send", name: "EFX Reverb Send Level", offset: 29, range: [0, 127], param: 29, group: "EFX" }
+          - { id: "efx.ctl1.source", name: "EFX Control Source 1", offset: 30, range: [0, 10], param: 30, enum: ctl_src11, group: "EFX Control" }
+          - { id: "efx.ctl1.depth", name: "EFX Control Depth 1", offset: 31, range: [0, 126], param: 31, display: "signed(value - 63)", default: 63, group: "EFX Control" }
+          - { id: "efx.ctl2.source", name: "EFX Control Source 2", offset: 32, range: [0, 10], param: 32, enum: ctl_src11, group: "EFX Control" }
+          - { id: "efx.ctl2.depth", name: "EFX Control Depth 2", offset: 33, range: [0, 126], param: 33, display: "signed(value - 63)", default: 63, group: "EFX Control" }
+          - { id: "chorus.level", name: "Chorus Level", offset: 34, range: [0, 127], param: 34, group: "Chorus" }
+          - { id: "chorus.rate", name: "Chorus Rate", offset: 35, range: [0, 127], param: 35, group: "Chorus" }
+          - { id: "chorus.depth", name: "Chorus Depth", offset: 36, range: [0, 127], param: 36, group: "Chorus" }
+          - { id: "chorus.pre_delay", name: "Chorus Pre Delay", offset: 37, range: [0, 127], param: 37, group: "Chorus" }
+          - { id: "chorus.feedback", name: "Chorus Feedback", offset: 38, range: [0, 127], param: 38, group: "Chorus" }
+          - { id: "chorus.output", name: "Chorus Output Assign", offset: 39, range: [0, 2], param: 39, enum: chorus_out, group: "Chorus" }
+          - { id: "reverb.type", name: "Reverb Type", offset: 40, range: [0, 7], param: 40, enum: reverb_type, group: "Reverb" }
+          - { id: "reverb.level", name: "Reverb Level", offset: 41, range: [0, 127], param: 41, group: "Reverb" }
+          - { id: "reverb.time", name: "Reverb Time", offset: 42, range: [0, 127], param: 42, group: "Reverb" }
+          - { id: "reverb.hf_damp", name: "Reverb HF Damp", offset: 43, range: [0, 17], param: 43, enum: hf_damp, default: 17, group: "Reverb" }
+          - { id: "reverb.feedback", name: "Reverb Feedback", offset: 44, range: [0, 127], param: 44, group: "Reverb" }
+          - { id: "tempo", name: "Default Tempo", offset: 45, word: nib2, range: [20, 250], param: 45, default: 120, group: "Performance" }
+          - { id: "key_range_sw", name: "Key Range Switch", offset: 47, range: [0, 1], param: 47, enum: off_on, group: "Performance" }
+      - section: Voice Reserve
+        parameters:
+          - { id: "voice_reserve1", name: "Part 1 Voice Reserve", label: "Part 1", offset: 48, range: [0, 64], param: 48 }
+          - { id: "voice_reserve2", name: "Part 2 Voice Reserve", label: "Part 2", offset: 49, range: [0, 64], param: 49 }
+          - { id: "voice_reserve3", name: "Part 3 Voice Reserve", label: "Part 3", offset: 50, range: [0, 64], param: 50 }
+          - { id: "voice_reserve4", name: "Part 4 Voice Reserve", label: "Part 4", offset: 51, range: [0, 64], param: 51 }
+          - { id: "voice_reserve5", name: "Part 5 Voice Reserve", label: "Part 5", offset: 52, range: [0, 64], param: 52 }
+          - { id: "voice_reserve6", name: "Part 6 Voice Reserve", label: "Part 6", offset: 53, range: [0, 64], param: 53 }
+          - { id: "voice_reserve7", name: "Part 7 Voice Reserve", label: "Part 7", offset: 54, range: [0, 64], param: 54 }
+          - { id: "voice_reserve8", name: "Part 8 Voice Reserve", label: "Part 8", offset: 55, range: [0, 64], param: 55 }
+          - { id: "voice_reserve9", name: "Part 9 Voice Reserve", label: "Part 9", offset: 56, range: [0, 64], param: 56 }
+          - { id: "voice_reserve10", name: "Part 10 Voice Reserve", label: "Part 10", offset: 57, range: [0, 64], param: 57 }
+          - { id: "voice_reserve11", name: "Part 11 Voice Reserve", label: "Part 11", offset: 58, range: [0, 64], param: 58 }
+          - { id: "voice_reserve12", name: "Part 12 Voice Reserve", label: "Part 12", offset: 59, range: [0, 64], param: 59 }
+          - { id: "voice_reserve13", name: "Part 13 Voice Reserve", label: "Part 13", offset: 60, range: [0, 64], param: 60 }
+          - { id: "voice_reserve14", name: "Part 14 Voice Reserve", label: "Part 14", offset: 61, range: [0, 64], param: 61 }
+          - { id: "voice_reserve15", name: "Part 15 Voice Reserve", label: "Part 15", offset: 62, range: [0, 64], param: 62 }
+          - { id: "voice_reserve16", name: "Part 16 Voice Reserve", label: "Part 16", offset: 63, range: [0, 64], param: 63 }
+      - repeat: { as: part, from: 1, count: 16, stride: 19, base: 64 }
+        section: "Part {part}"
+        caption: { row: "{part}", title: "Part {part}", column: Part }
+        table: [rx_switch, midi_channel, patch.group, patch.number, level, pan]
+        param_base: "01 00 10 00"    # part n at 01 00 (10 + n-1) 00
+        param_stride: "00 00 01 00"
+        parameters:
+          - { id: "rx_switch", name: "MIDI Receive Switch", offset: 0, range: [0, 1], param: 0, enum: off_on, default: 1, group: "MIDI" }
+          - { id: "midi_channel", name: "MIDI Channel", offset: 1, range: [0, 15], param: 1, display: "value + 1", group: "MIDI" }
+          - { id: "rx.program_change", name: "Receive Program Change", offset: 14, range: [0, 1], param: 14, enum: off_on, default: 1, group: "MIDI" }
+          - { id: "rx.volume", name: "Receive Volume", offset: 15, range: [0, 1], param: 15, enum: off_on, default: 1, group: "MIDI" }
+          - { id: "rx.hold1", name: "Receive Hold-1", offset: 16, range: [0, 1], param: 16, enum: off_on, default: 1, group: "MIDI" }
+          - { id: "patch.group", name: "Patch Group", offset: 2, range: [0, 2], param: 2, enum: patch_group, group: "Patch" }
+          - { id: "patch.group_id", name: "Patch Group ID", offset: 3, range: [0, 127], param: 3, group: "Patch" }
+          - { id: "patch.number", name: "Patch Number", offset: 4, word: nib2, range: [0, 254], param: 4, display: "value + 1", group: "Patch" }
+          - { id: "level", name: "Part Level", offset: 6, range: [0, 127], param: 6, default: 100, group: "Mix" }
+          - { id: "pan", name: "Part Pan", offset: 7, range: [0, 127], param: 7, display: "pan_lr(value - 64)", default: 64, group: "Mix" }
+          - { id: "coarse", name: "Pitch Coarse Tune", offset: 8, range: [0, 96], param: 8, display: "signed(value - 48)", default: 48, group: "Mix" }
+          - { id: "fine", name: "Pitch Fine Tune", offset: 9, range: [0, 100], param: 9, display: "signed(value - 50)", default: 50, group: "Mix" }
+          - { id: "output", name: "Output Assign", offset: 10, range: [0, 4], param: 10, enum: ["Mix", "EFX", "Output1", "Output2", "Patch"], default: 4, group: "Mix" }
+          - { id: "output_level", name: "Output Level", offset: 11, range: [0, 127], param: 11, default: 127, group: "Mix" }
+          - { id: "chorus_send", name: "Chorus Send Level", offset: 12, range: [0, 127], param: 12, group: "Mix" }
+          - { id: "reverb_send", name: "Reverb Send Level", offset: 13, range: [0, 127], param: 13, group: "Mix" }
+          - { id: "key.lower", name: "Key Range Lower", offset: 17, range: [0, 127], param: 17, display: "note(value)", group: "Key Range" }
+          - { id: "key.upper", name: "Key Range Upper", offset: 18, range: [0, 127], param: 18, display: "note(value)", default: 127, group: "Key Range" }
+
+  rhythm_set:
+    label: Rhythm Set
+    size: 3724
+    name: { offset: 0, length: 12, charset: ascii, param: "02 09 00 00" }
+    area: rhythm_temp
+    plays_on: [ "performance:part10.midi_channel" ]
+    param_message: data_set
+    param_base: "02 09 00 00"
+    parameters:
+      - repeat: { as: key, from: 35, count: 64, stride: 58, base: 12 }
+        section: "Key {note(key)}"
+        caption: { row: "{note(key)}", title: "Key {note(key)}", column: Key }
+        table: [switch, wave.group, wave.number, pitch.source_key, tva.level, pan]
+        param_base: "02 09 23 00"    # key 35 (B1) at 02 09 23 00, one 00 00 01 00 step per key
+        param_stride: "00 00 01 00"
+        envelope: { shape: segments, rates: [aenv.t1, aenv.t2, aenv.t3, aenv.t4], levels: ["0", aenv.l1, aenv.l2, aenv.l3, "0"] }
+        parameters:
+          - { id: "switch", name: "Tone Switch", offset: 0, range: [0, 1], param: 0, enum: off_on, default: 1, group: "Wave" }
+          - { id: "wave.group", name: "Wave Group", offset: 1, range: [0, 2], param: 1, enum: wave_group, group: "Wave" }
+          - { id: "wave.group_id", name: "Wave Group ID", offset: 2, range: [0, 127], param: 2, menu: { by: wave.group, when: 0, names: int_group, read: name }, group: "Wave" }
+          - { id: "wave.number", name: "Wave Number", offset: 3, word: nib2, range: [0, 254], param: 3, display: "value + 1", menu: [ { by: [wave.group, wave.group_id], when: [0, 1], names: int_a_waves, read: name }, { by: [wave.group, wave.group_id], when: [0, 2], names: int_b_waves, read: name } ], group: "Wave" }
+          - { id: "wave.gain", name: "Wave Gain", offset: 5, range: [0, 3], param: 5, enum: ["-6 dB", "0 dB", "+6 dB", "+12 dB"], default: 1, group: "Wave" }
+          - { id: "bend_range", name: "Bender Range", offset: 6, range: [0, 12], param: 6, group: "Note" }
+          - { id: "mute_group", name: "Mute Group", offset: 7, range: [0, 31], param: 7, display: "value", group: "Note" }
+          - { id: "env_mode", name: "Envelope Mode", offset: 8, range: [0, 1], param: 8, enum: ["No-Sustain", "Sustain"], group: "Note" }
+          - { id: "rx.volume", name: "Volume Control Switch", offset: 9, range: [0, 1], param: 9, enum: off_on, default: 1, group: "Note" }
+          - { id: "rx.hold1", name: "Hold-1 Control Switch", offset: 10, range: [0, 1], param: 10, enum: off_on, group: "Note" }
+          - { id: "rx.pan", name: "Pan Control Switch", offset: 11, range: [0, 2], param: 11, enum: ["Off", "Continuous", "Key-On"], default: 1, group: "Note" }
+          - { id: "pitch.source_key", name: "Source Key", offset: 12, range: [0, 127], param: 12, display: "note(value)", default: 60, group: "Pitch" }
+          - { id: "pitch.fine", name: "Fine Tune", offset: 13, range: [0, 100], param: 13, display: "signed(value - 50)", default: 50, group: "Pitch" }
+          - { id: "pitch.random", name: "Random Pitch Depth", offset: 14, range: [0, 30], param: 14, enum: random_pitch, group: "Pitch" }
+          - { id: "penv.depth", name: "P-ENV Depth", offset: 15, range: [0, 24], param: 15, display: "signed(value - 12)", default: 12, group: "P-ENV" }
+          - { id: "penv.velo_sens", name: "P-ENV Velocity Sensitivity", offset: 16, range: [0, 125], param: 16, display: "value * 2 - 50", default: 25, group: "P-ENV" }
+          - { id: "penv.velo_time", name: "P-ENV Velocity Time Sensitivity", offset: 17, range: [0, 14], param: 17, enum: sens14, default: 7, group: "P-ENV" }
+          - { id: "penv.t1", name: "P-ENV Time 1", label: "T1", offset: 18, range: [0, 127], param: 18, group: "P-ENV" }
+          - { id: "penv.t2", name: "P-ENV Time 2", label: "T2", offset: 19, range: [0, 127], param: 19, group: "P-ENV" }
+          - { id: "penv.t3", name: "P-ENV Time 3", label: "T3", offset: 20, range: [0, 127], param: 20, group: "P-ENV" }
+          - { id: "penv.t4", name: "P-ENV Time 4", label: "T4", offset: 21, range: [0, 127], param: 21, group: "P-ENV" }
+          - { id: "penv.l1", name: "P-ENV Level 1", label: "L1", offset: 22, range: [0, 126], param: 22, display: "signed(value - 63)", default: 63, group: "P-ENV" }
+          - { id: "penv.l2", name: "P-ENV Level 2", label: "L2", offset: 23, range: [0, 126], param: 23, display: "signed(value - 63)", default: 63, group: "P-ENV" }
+          - { id: "penv.l3", name: "P-ENV Level 3", label: "L3", offset: 24, range: [0, 126], param: 24, display: "signed(value - 63)", default: 63, group: "P-ENV" }
+          - { id: "penv.l4", name: "P-ENV Level 4", label: "L4", offset: 25, range: [0, 126], param: 25, display: "signed(value - 63)", default: 63, group: "P-ENV" }
+          - { id: "tvf.type", name: "Filter Type", offset: 26, range: [0, 4], param: 26, enum: filter_type, default: 1, group: "Filter" }
+          - { id: "tvf.cutoff", name: "Cutoff Frequency", offset: 27, range: [0, 127], param: 27, default: 127, group: "Filter" }
+          - { id: "tvf.resonance", name: "Resonance", offset: 28, range: [0, 127], param: 28, group: "Filter" }
+          - { id: "tvf.res_velo_sens", name: "Resonance Velocity Sensitivity", offset: 29, range: [0, 125], param: 29, display: "value * 2 - 50", default: 25, group: "Filter" }
+          - { id: "fenv.depth", name: "F-ENV Depth", offset: 30, range: [0, 126], param: 30, display: "signed(value - 63)", default: 63, group: "F-ENV" }
+          - { id: "fenv.velo_sens", name: "F-ENV Velocity Sensitivity", offset: 31, range: [0, 125], param: 31, display: "value * 2 - 50", default: 25, group: "F-ENV" }
+          - { id: "fenv.velo_time", name: "F-ENV Velocity Time Sensitivity", offset: 32, range: [0, 14], param: 32, enum: sens14, default: 7, group: "F-ENV" }
+          - { id: "fenv.t1", name: "F-ENV Time 1", label: "T1", offset: 33, range: [0, 127], param: 33, group: "F-ENV" }
+          - { id: "fenv.t2", name: "F-ENV Time 2", label: "T2", offset: 34, range: [0, 127], param: 34, group: "F-ENV" }
+          - { id: "fenv.t3", name: "F-ENV Time 3", label: "T3", offset: 35, range: [0, 127], param: 35, group: "F-ENV" }
+          - { id: "fenv.t4", name: "F-ENV Time 4", label: "T4", offset: 36, range: [0, 127], param: 36, group: "F-ENV" }
+          - { id: "fenv.l1", name: "F-ENV Level 1", label: "L1", offset: 37, range: [0, 127], param: 37, group: "F-ENV" }
+          - { id: "fenv.l2", name: "F-ENV Level 2", label: "L2", offset: 38, range: [0, 127], param: 38, group: "F-ENV" }
+          - { id: "fenv.l3", name: "F-ENV Level 3", label: "L3", offset: 39, range: [0, 127], param: 39, group: "F-ENV" }
+          - { id: "fenv.l4", name: "F-ENV Level 4", label: "L4", offset: 40, range: [0, 127], param: 40, group: "F-ENV" }
+          - { id: "tva.level", name: "Tone Level", offset: 41, range: [0, 127], param: 41, default: 127, group: "A-ENV" }
+          - { id: "aenv.velo_sens", name: "A-ENV Velocity Sensitivity", offset: 42, range: [0, 125], param: 42, display: "value * 2 - 50", default: 25, group: "A-ENV" }
+          - { id: "aenv.velo_time", name: "A-ENV Velocity Time Sensitivity", offset: 43, range: [0, 14], param: 43, enum: sens14, default: 7, group: "A-ENV" }
+          - { id: "aenv.t1", name: "A-ENV Time 1", label: "T1", offset: 44, range: [0, 127], param: 44, group: "A-ENV" }
+          - { id: "aenv.t2", name: "A-ENV Time 2", label: "T2", offset: 45, range: [0, 127], param: 45, group: "A-ENV" }
+          - { id: "aenv.t3", name: "A-ENV Time 3", label: "T3", offset: 46, range: [0, 127], param: 46, group: "A-ENV" }
+          - { id: "aenv.t4", name: "A-ENV Time 4", label: "T4", offset: 47, range: [0, 127], param: 47, group: "A-ENV" }
+          - { id: "aenv.l1", name: "A-ENV Level 1", label: "L1", offset: 48, range: [0, 127], param: 48, default: 127, group: "A-ENV" }
+          - { id: "aenv.l2", name: "A-ENV Level 2", label: "L2", offset: 49, range: [0, 127], param: 49, default: 127, group: "A-ENV" }
+          - { id: "aenv.l3", name: "A-ENV Level 3", label: "L3", offset: 50, range: [0, 127], param: 50, default: 127, group: "A-ENV" }
+          - { id: "pan", name: "Tone Pan", offset: 51, range: [0, 127], param: 51, display: "pan_lr(value - 64)", default: 64, group: "Output" }
+          - { id: "pan_random", name: "Random Pan Depth", offset: 52, range: [0, 63], param: 52, group: "Output" }
+          - { id: "pan_alternate", name: "Alternate Pan Depth", offset: 53, range: [1, 127], param: 53, display: "pan_lr(value - 64)", default: 64, group: "Output" }
+          - { id: "output", name: "Output Assign", offset: 54, range: [0, 3], param: 54, enum: tone_out, group: "Output" }
+          - { id: "output_level", name: "Output Level", offset: 55, range: [0, 127], param: 55, default: 127, group: "Output" }
+          - { id: "chorus_send", name: "Chorus Send Level", offset: 56, range: [0, 127], param: 56, group: "Output" }
+          - { id: "reverb_send", name: "Reverb Send Level", offset: 57, range: [0, 127], param: 57, group: "Output" }
+
+  system:
+    label: System
+    size: 244
+    area: system
+    recall: false              # system data: never sent on project load
+    param_message: data_set
+    param_base: "00 00 00 00"
+    parameters:
+      - section: System
+        parameters:
+          - { id: "panel_mode", name: "Panel Mode", offset: 0, range: [0, 2], param: 0, enum: ["Performance", "Patch", "GM"], default: 1, group: "Panel" }
+          - { id: "performance_number", name: "Performance Number", offset: 1, range: [0, 127], param: 1, group: "Panel" }
+          - { id: "patch.group", name: "Patch Mode Patch Group", offset: 2, range: [0, 2], param: 2, enum: patch_group, group: "Panel" }
+          - { id: "patch.group_id", name: "Patch Mode Patch Group ID", offset: 3, range: [0, 127], param: 3, group: "Panel" }
+          - { id: "patch.number", name: "Patch Mode Patch Number", offset: 4, word: nib2, range: [0, 254], param: 4, display: "value + 1", group: "Panel" }
+          - { id: "master_tune", name: "Master Tune", offset: 6, range: [0, 126], param: 6, display: "427.4 + value * 0.2", default: 63, group: "Sound" }
+          - { id: "scale_tune_sw", name: "Scale Tune Switch", offset: 7, range: [0, 1], param: 7, enum: off_on, group: "Sound" }
+          - { id: "efx_sw", name: "EFX Switch", offset: 8, range: [0, 1], param: 8, enum: off_on, default: 1, group: "Sound" }
+          - { id: "chorus_sw", name: "Chorus Switch", offset: 9, range: [0, 1], param: 9, enum: off_on, default: 1, group: "Sound" }
+          - { id: "reverb_sw", name: "Reverb Switch", offset: 10, range: [0, 1], param: 10, enum: off_on, default: 1, group: "Sound" }
+          - { id: "patch_remain", name: "Patch Remain", offset: 11, range: [0, 1], param: 11, enum: off_on, group: "Sound" }
+          - { id: "clock_source", name: "Clock Source", offset: 12, range: [0, 1], param: 12, enum: ["Int", "MIDI"], group: "Controls" }
+          - { id: "tap_source", name: "Tap Control Source", offset: 13, range: [0, 4], param: 13, enum: pedal_src, group: "Controls" }
+          - { id: "hold_source", name: "Hold Control Source", offset: 14, range: [0, 4], param: 14, enum: pedal_src, group: "Controls" }
+          - { id: "peak_source", name: "Peak Control Source", offset: 15, range: [0, 4], param: 15, enum: pedal_src, group: "Controls" }
+          - { id: "volume_source", name: "Volume Control Source", offset: 16, range: [0, 1], param: 16, enum: ["Volume", "Vol&Exp"], group: "Controls" }
+          - { id: "aftertouch_source", name: "Aftertouch Source", offset: 17, range: [0, 2], param: 17, enum: ["Ch-After", "Poly-After", "Ch&Poly"], group: "Controls" }
+          - { id: "sys_ctl1", name: "System Control Source 1", offset: 18, range: [0, 97], param: 18, enum: sys_ctl_src, group: "Controls" }
+          - { id: "sys_ctl2", name: "System Control Source 2", offset: 19, range: [0, 97], param: 19, enum: sys_ctl_src, group: "Controls" }
+          - { id: "rx.program_change", name: "Receive Program Change", offset: 20, range: [0, 1], param: 20, enum: off_on, default: 1, group: "Receive" }
+          - { id: "rx.bank_select", name: "Receive Bank Select", offset: 21, range: [0, 1], param: 21, enum: off_on, default: 1, group: "Receive" }
+          - { id: "rx.control_change", name: "Receive Control Change", offset: 22, range: [0, 1], param: 22, enum: off_on, default: 1, group: "Receive" }
+          - { id: "rx.modulation", name: "Receive Modulation", offset: 23, range: [0, 1], param: 23, enum: off_on, default: 1, group: "Receive" }
+          - { id: "rx.volume", name: "Receive Volume", offset: 24, range: [0, 1], param: 24, enum: off_on, default: 1, group: "Receive" }
+          - { id: "rx.hold1", name: "Receive Hold-1", offset: 25, range: [0, 1], param: 25, enum: off_on, default: 1, group: "Receive" }
+          - { id: "rx.bender", name: "Receive Bender", offset: 26, range: [0, 1], param: 26, enum: off_on, default: 1, group: "Receive" }
+          - { id: "rx.aftertouch", name: "Receive Aftertouch", offset: 27, range: [0, 1], param: 27, enum: off_on, default: 1, group: "Receive" }
+          - { id: "control_channel", name: "Control Channel", offset: 28, range: [0, 16], param: 28, enum: channel_off, default: 15, group: "MIDI" }
+          - { id: "patch_rx_channel", name: "Patch Receive Channel", offset: 29, range: [0, 15], param: 29, display: "value + 1", group: "MIDI" }
+          - { id: "rhythm_edit_source", name: "Rhythm Edit Source", offset: 30, range: [0, 1], param: 30, enum: ["Panel", "Panel&MIDI"], group: "MIDI" }
+          - { id: "preview_mode", name: "Preview Sound Mode", offset: 31, range: [0, 1], param: 31, enum: ["Single", "Chord"], group: "Preview" }
+          - { id: "preview.key1", name: "Preview Key 1", offset: 32, range: [0, 127], param: 32, display: "note(value)", default: 60, group: "Preview" }
+          - { id: "preview.velocity1", name: "Preview Velocity 1", offset: 33, range: [0, 127], param: 33, default: 100, group: "Preview" }
+          - { id: "preview.key2", name: "Preview Key 2", offset: 34, range: [0, 127], param: 34, display: "note(value)", default: 60, group: "Preview" }
+          - { id: "preview.velocity2", name: "Preview Velocity 2", offset: 35, range: [0, 127], param: 35, default: 100, group: "Preview" }
+          - { id: "preview.key3", name: "Preview Key 3", offset: 36, range: [0, 127], param: 36, display: "note(value)", default: 60, group: "Preview" }
+          - { id: "preview.velocity3", name: "Preview Velocity 3", offset: 37, range: [0, 127], param: 37, default: 100, group: "Preview" }
+          - { id: "preview.key4", name: "Preview Key 4", offset: 38, range: [0, 127], param: 38, display: "note(value)", default: 60, group: "Preview" }
+          - { id: "preview.velocity4", name: "Preview Velocity 4", offset: 39, range: [0, 127], param: 39, default: 100, group: "Preview" }
+      - repeat: { as: part, from: 1, count: 16, stride: 12, base: 40 }
+        section: "Part {part} Scale Tune"
+        caption: { row: "{part}", title: "Part {part} Scale Tune", column: Part }
+        table: [c, cs, d, ds, e, f]
+        param_base: "00 00 10 00"
+        param_stride: "00 00 01 00"
+        parameters:
+          - { id: "c", name: "Scale Tune for C", label: "C", offset: 0, range: [0, 127], param: 0, display: "signed(value - 64)", default: 64 }
+          - { id: "cs", name: "Scale Tune for C#", label: "C#", offset: 1, range: [0, 127], param: 1, display: "signed(value - 64)", default: 64 }
+          - { id: "d", name: "Scale Tune for D", label: "D", offset: 2, range: [0, 127], param: 2, display: "signed(value - 64)", default: 64 }
+          - { id: "ds", name: "Scale Tune for D#", label: "D#", offset: 3, range: [0, 127], param: 3, display: "signed(value - 64)", default: 64 }
+          - { id: "e", name: "Scale Tune for E", label: "E", offset: 4, range: [0, 127], param: 4, display: "signed(value - 64)", default: 64 }
+          - { id: "f", name: "Scale Tune for F", label: "F", offset: 5, range: [0, 127], param: 5, display: "signed(value - 64)", default: 64 }
+          - { id: "fs", name: "Scale Tune for F#", label: "F#", offset: 6, range: [0, 127], param: 6, display: "signed(value - 64)", default: 64 }
+          - { id: "g", name: "Scale Tune for G", label: "G", offset: 7, range: [0, 127], param: 7, display: "signed(value - 64)", default: 64 }
+          - { id: "gs", name: "Scale Tune for G#", label: "G#", offset: 8, range: [0, 127], param: 8, display: "signed(value - 64)", default: 64 }
+          - { id: "a", name: "Scale Tune for A", label: "A", offset: 9, range: [0, 127], param: 9, display: "signed(value - 64)", default: 64 }
+          - { id: "as", name: "Scale Tune for A#", label: "A#", offset: 10, range: [0, 127], param: 10, display: "signed(value - 64)", default: 64 }
+          - { id: "b", name: "Scale Tune for B", label: "B", offset: 11, range: [0, 127], param: 11, display: "signed(value - 64)", default: 64 }
+      - section: Patch Mode Scale Tune
+        parameters:
+          - { id: "patch_scale.c", name: "Scale Tune for C", label: "C", offset: 232, range: [0, 127], param: "00 00 20 00", display: "signed(value - 64)", default: 64 }
+          - { id: "patch_scale.cs", name: "Scale Tune for C#", label: "C#", offset: 233, range: [0, 127], param: "00 00 20 01", display: "signed(value - 64)", default: 64 }
+          - { id: "patch_scale.d", name: "Scale Tune for D", label: "D", offset: 234, range: [0, 127], param: "00 00 20 02", display: "signed(value - 64)", default: 64 }
+          - { id: "patch_scale.ds", name: "Scale Tune for D#", label: "D#", offset: 235, range: [0, 127], param: "00 00 20 03", display: "signed(value - 64)", default: 64 }
+          - { id: "patch_scale.e", name: "Scale Tune for E", label: "E", offset: 236, range: [0, 127], param: "00 00 20 04", display: "signed(value - 64)", default: 64 }
+          - { id: "patch_scale.f", name: "Scale Tune for F", label: "F", offset: 237, range: [0, 127], param: "00 00 20 05", display: "signed(value - 64)", default: 64 }
+          - { id: "patch_scale.fs", name: "Scale Tune for F#", label: "F#", offset: 238, range: [0, 127], param: "00 00 20 06", display: "signed(value - 64)", default: 64 }
+          - { id: "patch_scale.g", name: "Scale Tune for G", label: "G", offset: 239, range: [0, 127], param: "00 00 20 07", display: "signed(value - 64)", default: 64 }
+          - { id: "patch_scale.gs", name: "Scale Tune for G#", label: "G#", offset: 240, range: [0, 127], param: "00 00 20 08", display: "signed(value - 64)", default: 64 }
+          - { id: "patch_scale.a", name: "Scale Tune for A", label: "A", offset: 241, range: [0, 127], param: "00 00 20 09", display: "signed(value - 64)", default: 64 }
+          - { id: "patch_scale.as", name: "Scale Tune for A#", label: "A#", offset: 242, range: [0, 127], param: "00 00 20 0A", display: "signed(value - 64)", default: 64 }
+          - { id: "patch_scale.b", name: "Scale Tune for B", label: "B", offset: 243, range: [0, 127], param: "00 00 20 0B", display: "signed(value - 64)", default: 64 }
+
+# The EFX parameters' meanings by EFX type (pp. 114-121), each sent alone at its own address.
+unions:
+  efx_patch:
+    - values: [0]   # 1: Stereo-EQ
+      parameters:
+        - { id: "low_freq", name: "Low Frequency", offset: 0, range: [0, 1], param: "03 00 00 0D", enum: efx_low_freq }
+        - { id: "low_gain", name: "Low Gain", offset: 1, range: [0, 30], param: "03 00 00 0E", display: "signed(value - 15)" }
+        - { id: "high_freq", name: "High Frequency", offset: 2, range: [0, 1], param: "03 00 00 0F", enum: efx_high_freq }
+        - { id: "high_gain", name: "High Gain", offset: 3, range: [0, 30], param: "03 00 00 10", display: "signed(value - 15)" }
+        - { id: "p1.freq", name: "Peaking1 Frequency", offset: 4, range: [0, 16], param: "03 00 00 11", enum: efx_eq_freq, group: "Peaking 1" }
+        - { id: "p1.q", name: "Peaking1 Q", offset: 5, range: [0, 4], param: "03 00 00 12", enum: efx_q, group: "Peaking 1" }
+        - { id: "p1.gain", name: "Peaking1 Gain", offset: 6, range: [0, 30], param: "03 00 00 13", display: "signed(value - 15)", group: "Peaking 1" }
+        - { id: "p2.freq", name: "Peaking2 Frequency", offset: 7, range: [0, 16], param: "03 00 00 14", enum: efx_eq_freq, group: "Peaking 2" }
+        - { id: "p2.q", name: "Peaking2 Q", offset: 8, range: [0, 4], param: "03 00 00 15", enum: efx_q, group: "Peaking 2" }
+        - { id: "p2.gain", name: "Peaking2 Gain", offset: 9, range: [0, 30], param: "03 00 00 16", display: "signed(value - 15)", group: "Peaking 2" }
+        - { id: "level", name: "Output Level", offset: 10, range: [0, 127], param: "03 00 00 17" }
+    - values: [1, 2]   # 2, 3: Overdrive, Distortion
+      parameters:
+        - { id: "drive", name: "Drive", offset: 0, range: [0, 127], param: "03 00 00 0D" }
+        - { id: "level", name: "Output Level", offset: 1, range: [0, 127], param: "03 00 00 0E" }
+        - { id: "low_gain", name: "Low Gain", offset: 2, range: [0, 30], param: "03 00 00 0F", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 3, range: [0, 30], param: "03 00 00 10", display: "signed(value - 15)" }
+        - { id: "amp", name: "Amp Type", offset: 4, range: [0, 3], param: "03 00 00 11", enum: efx_amp }
+        - { id: "pan", name: "Output Pan", offset: 5, range: [0, 127], param: "03 00 00 12", display: "pan_lr(value - 64)" }
+    - values: [3]   # 4: Phaser
+      parameters:
+        - { id: "manual", name: "Manual", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_manual }
+        - { id: "rate", name: "Phaser Rate", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_rate }
+        - { id: "depth", name: "Phaser Depth", offset: 2, range: [0, 127], param: "03 00 00 0F" }
+        - { id: "resonance", name: "Resonance", offset: 3, range: [0, 127], param: "03 00 00 10" }
+        - { id: "mix", name: "Mix Level", offset: 4, range: [0, 127], param: "03 00 00 11" }
+        - { id: "pan", name: "Output Pan", offset: 5, range: [0, 127], param: "03 00 00 12", display: "pan_lr(value - 64)" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "03 00 00 13" }
+    - values: [4]   # 5: Spectrum
+      parameters:
+        - { id: "band1", name: "Band1 Level", offset: 0, range: [0, 30], param: "03 00 00 0D", display: "signed(value - 15)" }
+        - { id: "band2", name: "Band2 Level", offset: 1, range: [0, 30], param: "03 00 00 0E", display: "signed(value - 15)" }
+        - { id: "band3", name: "Band3 Level", offset: 2, range: [0, 30], param: "03 00 00 0F", display: "signed(value - 15)" }
+        - { id: "band4", name: "Band4 Level", offset: 3, range: [0, 30], param: "03 00 00 10", display: "signed(value - 15)" }
+        - { id: "band5", name: "Band5 Level", offset: 4, range: [0, 30], param: "03 00 00 11", display: "signed(value - 15)" }
+        - { id: "band6", name: "Band6 Level", offset: 5, range: [0, 30], param: "03 00 00 12", display: "signed(value - 15)" }
+        - { id: "band7", name: "Band7 Level", offset: 6, range: [0, 30], param: "03 00 00 13", display: "signed(value - 15)" }
+        - { id: "band8", name: "Band8 Level", offset: 7, range: [0, 30], param: "03 00 00 14", display: "signed(value - 15)" }
+        - { id: "width", name: "Band Width", offset: 8, range: [0, 4], param: "03 00 00 15", display: "value + 1" }
+        - { id: "pan", name: "Output Pan", offset: 9, range: [0, 127], param: "03 00 00 16", display: "pan_lr(value - 64)" }
+        - { id: "level", name: "Output Level", offset: 10, range: [0, 127], param: "03 00 00 17" }
+    - values: [5]   # 6: Enhancer
+      parameters:
+        - { id: "sens", name: "Sensitivity", offset: 0, range: [0, 127], param: "03 00 00 0D" }
+        - { id: "mix", name: "Mix Level", offset: 1, range: [0, 127], param: "03 00 00 0E" }
+        - { id: "low_gain", name: "Low Gain", offset: 2, range: [0, 30], param: "03 00 00 0F", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 3, range: [0, 30], param: "03 00 00 10", display: "signed(value - 15)" }
+        - { id: "level", name: "Output Level", offset: 4, range: [0, 127], param: "03 00 00 11" }
+    - values: [6]   # 7: Auto-Wah
+      parameters:
+        - { id: "filter", name: "Filter Type", offset: 0, range: [0, 1], param: "03 00 00 0D", enum: efx_wah_filter }
+        - { id: "sens", name: "Sensitivity", offset: 1, range: [0, 127], param: "03 00 00 0E" }
+        - { id: "manual", name: "Manual", offset: 2, range: [0, 127], param: "03 00 00 0F" }
+        - { id: "peak", name: "Peak", offset: 3, range: [0, 127], param: "03 00 00 10" }
+        - { id: "rate", name: "LFO Rate", offset: 4, range: [0, 125], param: "03 00 00 11", enum: efx_rate }
+        - { id: "depth", name: "LFO Depth", offset: 5, range: [0, 127], param: "03 00 00 12" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "03 00 00 13" }
+    - values: [7]   # 8: Rotary
+      parameters:
+        - { id: "low.slow", name: "Low Frequency Slow Rate", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_rate, group: "Woofer" }
+        - { id: "low.fast", name: "Low Frequency Fast Rate", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_rate, group: "Woofer" }
+        - { id: "low.accel", name: "Low Frequency Acceleration", offset: 2, range: [0, 15], param: "03 00 00 0F", group: "Woofer" }
+        - { id: "low.level", name: "Low Frequency Level", offset: 3, range: [0, 127], param: "03 00 00 10", group: "Woofer" }
+        - { id: "high.slow", name: "High Frequency Slow Rate", offset: 4, range: [0, 125], param: "03 00 00 11", enum: efx_rate, group: "Horn" }
+        - { id: "high.fast", name: "High Frequency Fast Rate", offset: 5, range: [0, 125], param: "03 00 00 12", enum: efx_rate, group: "Horn" }
+        - { id: "high.accel", name: "High Frequency Acceleration", offset: 6, range: [0, 15], param: "03 00 00 13", group: "Horn" }
+        - { id: "high.level", name: "High Frequency Level", offset: 7, range: [0, 127], param: "03 00 00 14", group: "Horn" }
+        - { id: "separation", name: "Separation", offset: 8, range: [0, 127], param: "03 00 00 15" }
+        - { id: "speed", name: "Speed", offset: 9, range: [0, 1], param: "03 00 00 16", enum: efx_speed }
+        - { id: "level", name: "Output Level", offset: 10, range: [0, 127], param: "03 00 00 17" }
+    - values: [8]   # 9: Compressor
+      parameters:
+        - { id: "attack", name: "Attack Rate", offset: 0, range: [0, 127], param: "03 00 00 0D" }
+        - { id: "sustain", name: "Sustain Rate", offset: 1, range: [0, 127], param: "03 00 00 0E" }
+        - { id: "post_gain", name: "Post Gain", offset: 2, range: [0, 3], param: "03 00 00 0F", enum: efx_post_gain }
+        - { id: "low_gain", name: "Low Gain", offset: 3, range: [0, 30], param: "03 00 00 10", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 4, range: [0, 30], param: "03 00 00 11", display: "signed(value - 15)" }
+        - { id: "pan", name: "Output Pan", offset: 5, range: [0, 127], param: "03 00 00 12", display: "pan_lr(value - 64)" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "03 00 00 13" }
+    - values: [9]   # 10: Limiter
+      parameters:
+        - { id: "threshold", name: "Threshold", offset: 0, range: [0, 127], param: "03 00 00 0D" }
+        - { id: "ratio", name: "Ratio", offset: 1, range: [0, 3], param: "03 00 00 0E", enum: efx_ratio }
+        - { id: "release", name: "Release Time", offset: 2, range: [0, 127], param: "03 00 00 0F" }
+        - { id: "post_gain", name: "Post Gain", offset: 3, range: [0, 3], param: "03 00 00 10", enum: efx_post_gain }
+        - { id: "low_gain", name: "Low Gain", offset: 4, range: [0, 30], param: "03 00 00 11", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 5, range: [0, 30], param: "03 00 00 12", display: "signed(value - 15)" }
+        - { id: "pan", name: "Output Pan", offset: 6, range: [0, 127], param: "03 00 00 13", display: "pan_lr(value - 64)" }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "03 00 00 14" }
+    - values: [10]   # 11: Hexa-Chorus
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_predelay }
+        - { id: "rate", name: "Chorus Rate", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_rate }
+        - { id: "depth", name: "Chorus Depth", offset: 2, range: [0, 127], param: "03 00 00 0F" }
+        - { id: "delay_dev", name: "Pre Delay Deviation", offset: 3, range: [0, 20], param: "03 00 00 10" }
+        - { id: "depth_dev", name: "Depth Deviation", offset: 4, range: [0, 40], param: "03 00 00 11", display: "signed(value - 20)" }
+        - { id: "pan_dev", name: "Pan Deviation", offset: 5, range: [0, 20], param: "03 00 00 12" }
+        - { id: "balance", name: "Effect Balance", offset: 6, range: [0, 100], param: "03 00 00 13", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "03 00 00 14" }
+    - values: [11]   # 12: Tremolo-Chorus
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_predelay }
+        - { id: "rate", name: "Chorus Rate", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_rate }
+        - { id: "depth", name: "Chorus Depth", offset: 2, range: [0, 127], param: "03 00 00 0F" }
+        - { id: "phase", name: "Chorus Phase", offset: 3, range: [0, 90], param: "03 00 00 10", display: "value * 2" }
+        - { id: "tremolo_rate", name: "Tremolo Rate", offset: 4, range: [0, 125], param: "03 00 00 11", enum: efx_rate }
+        - { id: "tremolo_sep", name: "Tremolo Separation", offset: 5, range: [0, 127], param: "03 00 00 12" }
+        - { id: "balance", name: "Effect Balance", offset: 6, range: [0, 100], param: "03 00 00 13", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "03 00 00 14" }
+    - values: [12]   # 13: Space-D
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_predelay }
+        - { id: "rate", name: "Chorus Rate", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_rate }
+        - { id: "depth", name: "Chorus Depth", offset: 2, range: [0, 127], param: "03 00 00 0F" }
+        - { id: "phase", name: "Phase", offset: 3, range: [0, 90], param: "03 00 00 10", display: "value * 2" }
+        - { id: "low_gain", name: "Low Gain", offset: 4, range: [0, 30], param: "03 00 00 11", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 5, range: [0, 30], param: "03 00 00 12", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 6, range: [0, 100], param: "03 00 00 13", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "03 00 00 14" }
+    - values: [13]   # 14: Stereo-Chorus
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_predelay }
+        - { id: "rate", name: "Chorus Rate", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_rate }
+        - { id: "depth", name: "Chorus Depth", offset: 2, range: [0, 127], param: "03 00 00 0F" }
+        - { id: "phase", name: "Phase", offset: 3, range: [0, 90], param: "03 00 00 10", display: "value * 2" }
+        - { id: "filter", name: "Filter Type", offset: 4, range: [0, 2], param: "03 00 00 11", enum: efx_filter }
+        - { id: "cutoff", name: "Cutoff Frequency", offset: 5, range: [0, 16], param: "03 00 00 12", enum: efx_cutoff }
+        - { id: "low_gain", name: "Low Gain", offset: 6, range: [0, 30], param: "03 00 00 13", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 7, range: [0, 30], param: "03 00 00 14", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 8, range: [0, 100], param: "03 00 00 15", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 9, range: [0, 127], param: "03 00 00 16" }
+    - values: [14]   # 15: Stereo-Flanger
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_predelay }
+        - { id: "rate", name: "LFO Rate", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_rate }
+        - { id: "depth", name: "LFO Depth", offset: 2, range: [0, 127], param: "03 00 00 0F" }
+        - { id: "feedback", name: "Feedback", offset: 3, range: [0, 98], param: "03 00 00 10", display: "signed((value - 49) * 2)" }
+        - { id: "phase", name: "Phase", offset: 4, range: [0, 90], param: "03 00 00 11", display: "value * 2" }
+        - { id: "filter", name: "Filter Type", offset: 5, range: [0, 2], param: "03 00 00 12", enum: efx_filter }
+        - { id: "cutoff", name: "Cutoff Frequency", offset: 6, range: [0, 16], param: "03 00 00 13", enum: efx_cutoff }
+        - { id: "low_gain", name: "Low Gain", offset: 7, range: [0, 30], param: "03 00 00 14", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 8, range: [0, 30], param: "03 00 00 15", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 9, range: [0, 100], param: "03 00 00 16", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 10, range: [0, 127], param: "03 00 00 17" }
+    - values: [15]   # 16: Step-Flanger
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_predelay }
+        - { id: "rate", name: "LFO Rate", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_rate }
+        - { id: "depth", name: "LFO Depth", offset: 2, range: [0, 127], param: "03 00 00 0F" }
+        - { id: "feedback", name: "Feedback", offset: 3, range: [0, 98], param: "03 00 00 10", display: "signed((value - 49) * 2)" }
+        - { id: "phase", name: "Phase", offset: 4, range: [0, 90], param: "03 00 00 11", display: "value * 2" }
+        - { id: "step_rate", name: "Step Rate", offset: 5, range: [0, 127], param: "03 00 00 12" }
+        - { id: "low_gain", name: "Low Gain", offset: 6, range: [0, 30], param: "03 00 00 13", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 7, range: [0, 30], param: "03 00 00 14", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 8, range: [0, 100], param: "03 00 00 15", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 9, range: [0, 127], param: "03 00 00 16" }
+    - values: [16]   # 17: Stereo-Delay
+      parameters:
+        - { id: "delay_l", name: "Delay Time Left", offset: 0, range: [0, 126], param: "03 00 00 0D", enum: efx_delay }
+        - { id: "delay_r", name: "Delay Time Right", offset: 1, range: [0, 126], param: "03 00 00 0E", enum: efx_delay }
+        - { id: "feedback", name: "Feedback", offset: 2, range: [0, 98], param: "03 00 00 0F", display: "signed((value - 49) * 2)" }
+        - { id: "fb_mode", name: "Feedback Mode", offset: 3, range: [0, 1], param: "03 00 00 10", enum: efx_fb_mode }
+        - { id: "phase_l", name: "Phase Left", offset: 4, range: [0, 1], param: "03 00 00 11", enum: efx_phase }
+        - { id: "phase_r", name: "Phase Right", offset: 5, range: [0, 1], param: "03 00 00 12", enum: efx_phase }
+        - { id: "hf_damp", name: "HF Damp", offset: 6, range: [0, 17], param: "03 00 00 13", enum: hf_damp }
+        - { id: "low_gain", name: "Low Gain", offset: 7, range: [0, 30], param: "03 00 00 14", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 8, range: [0, 30], param: "03 00 00 15", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 9, range: [0, 100], param: "03 00 00 16", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 10, range: [0, 127], param: "03 00 00 17" }
+    - values: [17]   # 18: Modulation-Delay
+      parameters:
+        - { id: "delay_l", name: "Delay Time Left", offset: 0, range: [0, 126], param: "03 00 00 0D", enum: efx_delay }
+        - { id: "delay_r", name: "Delay Time Right", offset: 1, range: [0, 126], param: "03 00 00 0E", enum: efx_delay }
+        - { id: "feedback", name: "Feedback", offset: 2, range: [0, 98], param: "03 00 00 0F", display: "signed((value - 49) * 2)" }
+        - { id: "fb_mode", name: "Feedback Mode", offset: 3, range: [0, 1], param: "03 00 00 10", enum: efx_fb_mode }
+        - { id: "rate", name: "Modulation Rate", offset: 4, range: [0, 125], param: "03 00 00 11", enum: efx_rate }
+        - { id: "depth", name: "Modulation Depth", offset: 5, range: [0, 127], param: "03 00 00 12" }
+        - { id: "phase", name: "Phase", offset: 6, range: [0, 90], param: "03 00 00 13", display: "value * 2" }
+        - { id: "hf_damp", name: "HF Damp", offset: 7, range: [0, 17], param: "03 00 00 14", enum: hf_damp }
+        - { id: "low_gain", name: "Low Gain", offset: 8, range: [0, 30], param: "03 00 00 15", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 9, range: [0, 30], param: "03 00 00 16", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 10, range: [0, 100], param: "03 00 00 17", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 11, range: [0, 127], param: "03 00 00 18" }
+    - values: [18]   # 19: Triple-Tap-Delay
+      parameters:
+        - { id: "delay_c", name: "Delay Time Center", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_tap_delay }
+        - { id: "delay_l", name: "Delay Time Left", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_tap_delay }
+        - { id: "delay_r", name: "Delay Time Right", offset: 2, range: [0, 125], param: "03 00 00 0F", enum: efx_tap_delay }
+        - { id: "feedback", name: "Feedback", offset: 3, range: [0, 98], param: "03 00 00 10", display: "signed((value - 49) * 2)" }
+        - { id: "level_c", name: "Center Level", offset: 4, range: [0, 127], param: "03 00 00 11" }
+        - { id: "level_l", name: "Left Level", offset: 5, range: [0, 127], param: "03 00 00 12" }
+        - { id: "level_r", name: "Right Level", offset: 6, range: [0, 127], param: "03 00 00 13" }
+        - { id: "hf_damp", name: "HF Damp", offset: 7, range: [0, 17], param: "03 00 00 14", enum: hf_damp }
+        - { id: "low_gain", name: "Low Gain", offset: 8, range: [0, 30], param: "03 00 00 15", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 9, range: [0, 30], param: "03 00 00 16", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 10, range: [0, 100], param: "03 00 00 17", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 11, range: [0, 127], param: "03 00 00 18" }
+    - values: [19]   # 20: Quadruple-Tap-Delay
+      parameters:
+        - { id: "delay1", name: "Delay Time 1", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_tap_delay }
+        - { id: "delay2", name: "Delay Time 2", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_tap_delay }
+        - { id: "delay3", name: "Delay Time 3", offset: 2, range: [0, 125], param: "03 00 00 0F", enum: efx_tap_delay }
+        - { id: "delay4", name: "Delay Time 4", offset: 3, range: [0, 125], param: "03 00 00 10", enum: efx_tap_delay }
+        - { id: "level1", name: "Level 1", offset: 4, range: [0, 127], param: "03 00 00 11" }
+        - { id: "level2", name: "Level 2", offset: 5, range: [0, 127], param: "03 00 00 12" }
+        - { id: "level3", name: "Level 3", offset: 6, range: [0, 127], param: "03 00 00 13" }
+        - { id: "level4", name: "Level 4", offset: 7, range: [0, 127], param: "03 00 00 14" }
+        - { id: "feedback", name: "Feedback", offset: 8, range: [0, 98], param: "03 00 00 15", display: "signed((value - 49) * 2)" }
+        - { id: "hf_damp", name: "HF Damp", offset: 9, range: [0, 17], param: "03 00 00 16", enum: hf_damp }
+        - { id: "balance", name: "Effect Balance", offset: 10, range: [0, 100], param: "03 00 00 17", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 11, range: [0, 127], param: "03 00 00 18" }
+    - values: [20]   # 21: Time-Control-Delay
+      parameters:
+        - { id: "delay", name: "Delay Time", offset: 0, range: [0, 120], param: "03 00 00 0D", enum: efx_tc_delay }
+        - { id: "accel", name: "Acceleration", offset: 1, range: [0, 15], param: "03 00 00 0E" }
+        - { id: "feedback", name: "Feedback", offset: 2, range: [0, 98], param: "03 00 00 0F", display: "signed((value - 49) * 2)" }
+        - { id: "pan", name: "Output Pan", offset: 3, range: [0, 127], param: "03 00 00 10", display: "pan_lr(value - 64)" }
+        - { id: "hf_damp", name: "HF Damp", offset: 4, range: [0, 17], param: "03 00 00 11", enum: hf_damp }
+        - { id: "low_gain", name: "Low Gain", offset: 5, range: [0, 30], param: "03 00 00 12", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 6, range: [0, 30], param: "03 00 00 13", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 7, range: [0, 100], param: "03 00 00 14", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 8, range: [0, 127], param: "03 00 00 15" }
+    - values: [21]   # 22: 2Voice-Pitch-Shifter
+      parameters:
+        - { id: "a.coarse", name: "Coarse Pitch A", offset: 0, range: [0, 36], param: "03 00 00 0D", display: "signed(value - 24)", group: "Voice A" }
+        - { id: "a.fine", name: "Fine Pitch A", offset: 1, range: [0, 100], param: "03 00 00 0E", display: "signed((value - 50) * 2)", group: "Voice A" }
+        - { id: "a.pan", name: "Output Pan A", offset: 2, range: [0, 127], param: "03 00 00 0F", display: "pan_lr(value - 64)", group: "Voice A" }
+        - { id: "a.pre_delay", name: "Pre Delay Time A", offset: 3, range: [0, 126], param: "03 00 00 10", enum: efx_delay, group: "Voice A" }
+        - { id: "b.coarse", name: "Coarse Pitch B", offset: 4, range: [0, 36], param: "03 00 00 11", display: "signed(value - 24)", group: "Voice B" }
+        - { id: "b.fine", name: "Fine Pitch B", offset: 5, range: [0, 100], param: "03 00 00 12", display: "signed((value - 50) * 2)", group: "Voice B" }
+        - { id: "b.pan", name: "Output Pan B", offset: 6, range: [0, 127], param: "03 00 00 13", display: "pan_lr(value - 64)", group: "Voice B" }
+        - { id: "b.pre_delay", name: "Pre Delay Time B", offset: 7, range: [0, 126], param: "03 00 00 14", enum: efx_delay, group: "Voice B" }
+        - { id: "mode", name: "Pitch Shift Mode", offset: 8, range: [0, 4], param: "03 00 00 15", display: "value + 1" }
+        - { id: "ab_balance", name: "Level Balance", offset: 9, range: [0, 100], param: "03 00 00 16", enum: efx_ab_balance }
+        - { id: "balance", name: "Effect Balance", offset: 10, range: [0, 100], param: "03 00 00 17", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 11, range: [0, 127], param: "03 00 00 18" }
+    - values: [22]   # 23: Fbk-Pitch-Shifter
+      parameters:
+        - { id: "coarse", name: "Coarse Pitch", offset: 0, range: [0, 36], param: "03 00 00 0D", display: "signed(value - 24)" }
+        - { id: "fine", name: "Fine Pitch", offset: 1, range: [0, 100], param: "03 00 00 0E", display: "signed((value - 50) * 2)" }
+        - { id: "pan", name: "Output Pan", offset: 2, range: [0, 127], param: "03 00 00 0F", display: "pan_lr(value - 64)" }
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 3, range: [0, 126], param: "03 00 00 10", enum: efx_delay }
+        - { id: "mode", name: "Pitch Shift Mode", offset: 4, range: [0, 4], param: "03 00 00 11", display: "value + 1" }
+        - { id: "feedback", name: "Feedback", offset: 5, range: [0, 98], param: "03 00 00 12", display: "signed((value - 49) * 2)" }
+        - { id: "low_gain", name: "Low Gain", offset: 6, range: [0, 30], param: "03 00 00 13", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 7, range: [0, 30], param: "03 00 00 14", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 8, range: [0, 100], param: "03 00 00 15", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 9, range: [0, 127], param: "03 00 00 16" }
+    - values: [23]   # 24: Reverb
+      parameters:
+        - { id: "type", name: "Reverb Type", offset: 0, range: [0, 5], param: "03 00 00 0D", enum: efx_reverb }
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_predelay }
+        - { id: "time", name: "Reverb Time", offset: 2, range: [0, 127], param: "03 00 00 0F" }
+        - { id: "hf_damp", name: "HF Damp", offset: 3, range: [0, 17], param: "03 00 00 10", enum: hf_damp }
+        - { id: "low_gain", name: "Low Gain", offset: 4, range: [0, 30], param: "03 00 00 11", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 5, range: [0, 30], param: "03 00 00 12", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 6, range: [0, 100], param: "03 00 00 13", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "03 00 00 14" }
+    - values: [24]   # 25: Gate-Reverb
+      parameters:
+        - { id: "type", name: "Reverb Type", offset: 0, range: [0, 3], param: "03 00 00 0D", enum: efx_gate_reverb }
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_predelay }
+        - { id: "gate_time", name: "Gate Time", offset: 2, range: [0, 99], param: "03 00 00 0F", display: "value * 5 + 5" }
+        - { id: "low_gain", name: "Low Gain", offset: 3, range: [0, 30], param: "03 00 00 10", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 4, range: [0, 30], param: "03 00 00 11", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 5, range: [0, 100], param: "03 00 00 12", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "03 00 00 13" }
+    - values: [25, 28]   # 26, 29: Overdrive/Distortion->Chorus
+      parameters:
+        - { id: "drive", name: "Drive", offset: 0, range: [0, 127], param: "03 00 00 0D", group: "Drive" }
+        - { id: "drive_pan", name: "Drive Pan", offset: 1, range: [0, 127], param: "03 00 00 0E", display: "pan_lr(value - 64)", group: "Drive" }
+        - { id: "chorus.pre_delay", name: "Chorus Pre Delay", offset: 2, range: [0, 125], param: "03 00 00 0F", enum: efx_predelay, group: "Chorus" }
+        - { id: "chorus.rate", name: "Chorus Rate", offset: 3, range: [0, 125], param: "03 00 00 10", enum: efx_rate, group: "Chorus" }
+        - { id: "chorus.depth", name: "Chorus Depth", offset: 4, range: [0, 127], param: "03 00 00 11", group: "Chorus" }
+        - { id: "chorus.balance", name: "Chorus Balance", offset: 5, range: [0, 100], param: "03 00 00 12", enum: efx_balance, group: "Chorus" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "03 00 00 13" }
+    - values: [26, 29]   # 27, 30: Overdrive/Distortion->Flanger
+      parameters:
+        - { id: "drive", name: "Drive", offset: 0, range: [0, 127], param: "03 00 00 0D", group: "Drive" }
+        - { id: "drive_pan", name: "Drive Pan", offset: 1, range: [0, 127], param: "03 00 00 0E", display: "pan_lr(value - 64)", group: "Drive" }
+        - { id: "flanger.pre_delay", name: "Flanger Pre Delay", offset: 2, range: [0, 125], param: "03 00 00 0F", enum: efx_predelay, group: "Flanger" }
+        - { id: "flanger.rate", name: "Flanger Rate", offset: 3, range: [0, 125], param: "03 00 00 10", enum: efx_rate, group: "Flanger" }
+        - { id: "flanger.depth", name: "Flanger Depth", offset: 4, range: [0, 127], param: "03 00 00 11", group: "Flanger" }
+        - { id: "flanger.feedback", name: "Flanger Feedback", offset: 5, range: [0, 98], param: "03 00 00 12", display: "signed((value - 49) * 2)", group: "Flanger" }
+        - { id: "flanger.balance", name: "Flanger Balance", offset: 6, range: [0, 100], param: "03 00 00 13", enum: efx_balance, group: "Flanger" }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "03 00 00 14" }
+    - values: [27, 30]   # 28, 31: Overdrive/Distortion->Delay
+      parameters:
+        - { id: "drive", name: "Drive", offset: 0, range: [0, 127], param: "03 00 00 0D", group: "Drive" }
+        - { id: "drive_pan", name: "Drive Pan", offset: 1, range: [0, 127], param: "03 00 00 0E", display: "pan_lr(value - 64)", group: "Drive" }
+        - { id: "delay.time", name: "Delay Time", offset: 2, range: [0, 126], param: "03 00 00 0F", enum: efx_delay, group: "Delay" }
+        - { id: "delay.feedback", name: "Delay Feedback", offset: 3, range: [0, 98], param: "03 00 00 10", display: "signed((value - 49) * 2)", group: "Delay" }
+        - { id: "delay.hf_damp", name: "Delay HF Damp", offset: 4, range: [0, 17], param: "03 00 00 11", enum: hf_damp, group: "Delay" }
+        - { id: "delay.balance", name: "Delay Balance", offset: 5, range: [0, 100], param: "03 00 00 12", enum: efx_balance, group: "Delay" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "03 00 00 13" }
+    - values: [31]   # 32: Enhancer->Chorus
+      parameters:
+        - { id: "sens", name: "Sensitivity", offset: 0, range: [0, 127], param: "03 00 00 0D", group: "Enhancer" }
+        - { id: "mix", name: "Mix Level", offset: 1, range: [0, 127], param: "03 00 00 0E", group: "Enhancer" }
+        - { id: "chorus.pre_delay", name: "Chorus Pre Delay", offset: 2, range: [0, 125], param: "03 00 00 0F", enum: efx_predelay, group: "Chorus" }
+        - { id: "chorus.rate", name: "Chorus Rate", offset: 3, range: [0, 125], param: "03 00 00 10", enum: efx_rate, group: "Chorus" }
+        - { id: "chorus.depth", name: "Chorus Depth", offset: 4, range: [0, 127], param: "03 00 00 11", group: "Chorus" }
+        - { id: "chorus.balance", name: "Chorus Balance", offset: 5, range: [0, 100], param: "03 00 00 12", enum: efx_balance, group: "Chorus" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "03 00 00 13" }
+    - values: [32]   # 33: Enhancer->Flanger
+      parameters:
+        - { id: "sens", name: "Sensitivity", offset: 0, range: [0, 127], param: "03 00 00 0D", group: "Enhancer" }
+        - { id: "mix", name: "Mix Level", offset: 1, range: [0, 127], param: "03 00 00 0E", group: "Enhancer" }
+        - { id: "flanger.pre_delay", name: "Flanger Pre Delay", offset: 2, range: [0, 125], param: "03 00 00 0F", enum: efx_predelay, group: "Flanger" }
+        - { id: "flanger.rate", name: "Flanger Rate", offset: 3, range: [0, 125], param: "03 00 00 10", enum: efx_rate, group: "Flanger" }
+        - { id: "flanger.depth", name: "Flanger Depth", offset: 4, range: [0, 127], param: "03 00 00 11", group: "Flanger" }
+        - { id: "flanger.feedback", name: "Flanger Feedback", offset: 5, range: [0, 98], param: "03 00 00 12", display: "signed((value - 49) * 2)", group: "Flanger" }
+        - { id: "flanger.balance", name: "Flanger Balance", offset: 6, range: [0, 100], param: "03 00 00 13", enum: efx_balance, group: "Flanger" }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "03 00 00 14" }
+    - values: [33]   # 34: Enhancer->Delay
+      parameters:
+        - { id: "sens", name: "Sensitivity", offset: 0, range: [0, 127], param: "03 00 00 0D", group: "Enhancer" }
+        - { id: "mix", name: "Mix Level", offset: 1, range: [0, 127], param: "03 00 00 0E", group: "Enhancer" }
+        - { id: "delay.time", name: "Delay Time", offset: 2, range: [0, 126], param: "03 00 00 0F", enum: efx_delay, group: "Delay" }
+        - { id: "delay.feedback", name: "Delay Feedback", offset: 3, range: [0, 98], param: "03 00 00 10", display: "signed((value - 49) * 2)", group: "Delay" }
+        - { id: "delay.hf_damp", name: "Delay HF Damp", offset: 4, range: [0, 17], param: "03 00 00 11", enum: hf_damp, group: "Delay" }
+        - { id: "delay.balance", name: "Delay Balance", offset: 5, range: [0, 100], param: "03 00 00 12", enum: efx_balance, group: "Delay" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "03 00 00 13" }
+    - values: [34, 37]   # 35, 38: Chorus->Delay, Chorus/Delay
+      parameters:
+        - { id: "chorus.pre_delay", name: "Chorus Pre Delay", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_predelay, group: "Chorus" }
+        - { id: "chorus.rate", name: "Chorus Rate", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_rate, group: "Chorus" }
+        - { id: "chorus.depth", name: "Chorus Depth", offset: 2, range: [0, 127], param: "03 00 00 0F", group: "Chorus" }
+        - { id: "chorus.balance", name: "Chorus Balance", offset: 3, range: [0, 100], param: "03 00 00 10", enum: efx_balance, group: "Chorus" }
+        - { id: "delay.time", name: "Delay Time", offset: 4, range: [0, 126], param: "03 00 00 11", enum: efx_delay, group: "Delay" }
+        - { id: "delay.feedback", name: "Delay Feedback", offset: 5, range: [0, 98], param: "03 00 00 12", display: "signed((value - 49) * 2)", group: "Delay" }
+        - { id: "delay.hf_damp", name: "Delay HF Damp", offset: 6, range: [0, 17], param: "03 00 00 13", enum: hf_damp, group: "Delay" }
+        - { id: "delay.balance", name: "Delay Balance", offset: 7, range: [0, 100], param: "03 00 00 14", enum: efx_balance, group: "Delay" }
+        - { id: "level", name: "Output Level", offset: 8, range: [0, 127], param: "03 00 00 15" }
+    - values: [35, 38]   # 36, 39: Flanger->Delay, Flanger/Delay
+      parameters:
+        - { id: "flanger.pre_delay", name: "Flanger Pre Delay", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_predelay, group: "Flanger" }
+        - { id: "flanger.rate", name: "Flanger Rate", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_rate, group: "Flanger" }
+        - { id: "flanger.depth", name: "Flanger Depth", offset: 2, range: [0, 127], param: "03 00 00 0F", group: "Flanger" }
+        - { id: "flanger.feedback", name: "Flanger Feedback", offset: 3, range: [0, 98], param: "03 00 00 10", display: "signed((value - 49) * 2)", group: "Flanger" }
+        - { id: "flanger.balance", name: "Flanger Balance", offset: 4, range: [0, 100], param: "03 00 00 11", enum: efx_balance, group: "Flanger" }
+        - { id: "delay.time", name: "Delay Time", offset: 5, range: [0, 126], param: "03 00 00 12", enum: efx_delay, group: "Delay" }
+        - { id: "delay.feedback", name: "Delay Feedback", offset: 6, range: [0, 98], param: "03 00 00 13", display: "signed((value - 49) * 2)", group: "Delay" }
+        - { id: "delay.hf_damp", name: "Delay HF Damp", offset: 7, range: [0, 17], param: "03 00 00 14", enum: hf_damp, group: "Delay" }
+        - { id: "delay.balance", name: "Delay Balance", offset: 8, range: [0, 100], param: "03 00 00 15", enum: efx_balance, group: "Delay" }
+        - { id: "level", name: "Output Level", offset: 9, range: [0, 127], param: "03 00 00 16" }
+    - values: [36, 39]   # 37, 40: Chorus->Flanger, Chorus/Flanger
+      parameters:
+        - { id: "chorus.pre_delay", name: "Chorus Pre Delay", offset: 0, range: [0, 125], param: "03 00 00 0D", enum: efx_predelay, group: "Chorus" }
+        - { id: "chorus.rate", name: "Chorus Rate", offset: 1, range: [0, 125], param: "03 00 00 0E", enum: efx_rate, group: "Chorus" }
+        - { id: "chorus.depth", name: "Chorus Depth", offset: 2, range: [0, 127], param: "03 00 00 0F", group: "Chorus" }
+        - { id: "chorus.balance", name: "Chorus Balance", offset: 3, range: [0, 100], param: "03 00 00 10", enum: efx_balance, group: "Chorus" }
+        - { id: "flanger.pre_delay", name: "Flanger Pre Delay", offset: 4, range: [0, 125], param: "03 00 00 11", enum: efx_predelay, group: "Flanger" }
+        - { id: "flanger.rate", name: "Flanger Rate", offset: 5, range: [0, 125], param: "03 00 00 12", enum: efx_rate, group: "Flanger" }
+        - { id: "flanger.depth", name: "Flanger Depth", offset: 6, range: [0, 127], param: "03 00 00 13", group: "Flanger" }
+        - { id: "flanger.feedback", name: "Flanger Feedback", offset: 7, range: [0, 98], param: "03 00 00 14", display: "signed((value - 49) * 2)", group: "Flanger" }
+        - { id: "flanger.balance", name: "Flanger Balance", offset: 8, range: [0, 100], param: "03 00 00 15", enum: efx_balance, group: "Flanger" }
+        - { id: "level", name: "Output Level", offset: 9, range: [0, 127], param: "03 00 00 16" }
+  efx_performance:
+    - values: [0]   # 1: Stereo-EQ
+      parameters:
+        - { id: "low_freq", name: "Low Frequency", offset: 0, range: [0, 1], param: "01 00 00 0E", enum: efx_low_freq }
+        - { id: "low_gain", name: "Low Gain", offset: 1, range: [0, 30], param: "01 00 00 0F", display: "signed(value - 15)" }
+        - { id: "high_freq", name: "High Frequency", offset: 2, range: [0, 1], param: "01 00 00 10", enum: efx_high_freq }
+        - { id: "high_gain", name: "High Gain", offset: 3, range: [0, 30], param: "01 00 00 11", display: "signed(value - 15)" }
+        - { id: "p1.freq", name: "Peaking1 Frequency", offset: 4, range: [0, 16], param: "01 00 00 12", enum: efx_eq_freq, group: "Peaking 1" }
+        - { id: "p1.q", name: "Peaking1 Q", offset: 5, range: [0, 4], param: "01 00 00 13", enum: efx_q, group: "Peaking 1" }
+        - { id: "p1.gain", name: "Peaking1 Gain", offset: 6, range: [0, 30], param: "01 00 00 14", display: "signed(value - 15)", group: "Peaking 1" }
+        - { id: "p2.freq", name: "Peaking2 Frequency", offset: 7, range: [0, 16], param: "01 00 00 15", enum: efx_eq_freq, group: "Peaking 2" }
+        - { id: "p2.q", name: "Peaking2 Q", offset: 8, range: [0, 4], param: "01 00 00 16", enum: efx_q, group: "Peaking 2" }
+        - { id: "p2.gain", name: "Peaking2 Gain", offset: 9, range: [0, 30], param: "01 00 00 17", display: "signed(value - 15)", group: "Peaking 2" }
+        - { id: "level", name: "Output Level", offset: 10, range: [0, 127], param: "01 00 00 18" }
+    - values: [1, 2]   # 2, 3: Overdrive, Distortion
+      parameters:
+        - { id: "drive", name: "Drive", offset: 0, range: [0, 127], param: "01 00 00 0E" }
+        - { id: "level", name: "Output Level", offset: 1, range: [0, 127], param: "01 00 00 0F" }
+        - { id: "low_gain", name: "Low Gain", offset: 2, range: [0, 30], param: "01 00 00 10", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 3, range: [0, 30], param: "01 00 00 11", display: "signed(value - 15)" }
+        - { id: "amp", name: "Amp Type", offset: 4, range: [0, 3], param: "01 00 00 12", enum: efx_amp }
+        - { id: "pan", name: "Output Pan", offset: 5, range: [0, 127], param: "01 00 00 13", display: "pan_lr(value - 64)" }
+    - values: [3]   # 4: Phaser
+      parameters:
+        - { id: "manual", name: "Manual", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_manual }
+        - { id: "rate", name: "Phaser Rate", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_rate }
+        - { id: "depth", name: "Phaser Depth", offset: 2, range: [0, 127], param: "01 00 00 10" }
+        - { id: "resonance", name: "Resonance", offset: 3, range: [0, 127], param: "01 00 00 11" }
+        - { id: "mix", name: "Mix Level", offset: 4, range: [0, 127], param: "01 00 00 12" }
+        - { id: "pan", name: "Output Pan", offset: 5, range: [0, 127], param: "01 00 00 13", display: "pan_lr(value - 64)" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "01 00 00 14" }
+    - values: [4]   # 5: Spectrum
+      parameters:
+        - { id: "band1", name: "Band1 Level", offset: 0, range: [0, 30], param: "01 00 00 0E", display: "signed(value - 15)" }
+        - { id: "band2", name: "Band2 Level", offset: 1, range: [0, 30], param: "01 00 00 0F", display: "signed(value - 15)" }
+        - { id: "band3", name: "Band3 Level", offset: 2, range: [0, 30], param: "01 00 00 10", display: "signed(value - 15)" }
+        - { id: "band4", name: "Band4 Level", offset: 3, range: [0, 30], param: "01 00 00 11", display: "signed(value - 15)" }
+        - { id: "band5", name: "Band5 Level", offset: 4, range: [0, 30], param: "01 00 00 12", display: "signed(value - 15)" }
+        - { id: "band6", name: "Band6 Level", offset: 5, range: [0, 30], param: "01 00 00 13", display: "signed(value - 15)" }
+        - { id: "band7", name: "Band7 Level", offset: 6, range: [0, 30], param: "01 00 00 14", display: "signed(value - 15)" }
+        - { id: "band8", name: "Band8 Level", offset: 7, range: [0, 30], param: "01 00 00 15", display: "signed(value - 15)" }
+        - { id: "width", name: "Band Width", offset: 8, range: [0, 4], param: "01 00 00 16", display: "value + 1" }
+        - { id: "pan", name: "Output Pan", offset: 9, range: [0, 127], param: "01 00 00 17", display: "pan_lr(value - 64)" }
+        - { id: "level", name: "Output Level", offset: 10, range: [0, 127], param: "01 00 00 18" }
+    - values: [5]   # 6: Enhancer
+      parameters:
+        - { id: "sens", name: "Sensitivity", offset: 0, range: [0, 127], param: "01 00 00 0E" }
+        - { id: "mix", name: "Mix Level", offset: 1, range: [0, 127], param: "01 00 00 0F" }
+        - { id: "low_gain", name: "Low Gain", offset: 2, range: [0, 30], param: "01 00 00 10", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 3, range: [0, 30], param: "01 00 00 11", display: "signed(value - 15)" }
+        - { id: "level", name: "Output Level", offset: 4, range: [0, 127], param: "01 00 00 12" }
+    - values: [6]   # 7: Auto-Wah
+      parameters:
+        - { id: "filter", name: "Filter Type", offset: 0, range: [0, 1], param: "01 00 00 0E", enum: efx_wah_filter }
+        - { id: "sens", name: "Sensitivity", offset: 1, range: [0, 127], param: "01 00 00 0F" }
+        - { id: "manual", name: "Manual", offset: 2, range: [0, 127], param: "01 00 00 10" }
+        - { id: "peak", name: "Peak", offset: 3, range: [0, 127], param: "01 00 00 11" }
+        - { id: "rate", name: "LFO Rate", offset: 4, range: [0, 125], param: "01 00 00 12", enum: efx_rate }
+        - { id: "depth", name: "LFO Depth", offset: 5, range: [0, 127], param: "01 00 00 13" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "01 00 00 14" }
+    - values: [7]   # 8: Rotary
+      parameters:
+        - { id: "low.slow", name: "Low Frequency Slow Rate", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_rate, group: "Woofer" }
+        - { id: "low.fast", name: "Low Frequency Fast Rate", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_rate, group: "Woofer" }
+        - { id: "low.accel", name: "Low Frequency Acceleration", offset: 2, range: [0, 15], param: "01 00 00 10", group: "Woofer" }
+        - { id: "low.level", name: "Low Frequency Level", offset: 3, range: [0, 127], param: "01 00 00 11", group: "Woofer" }
+        - { id: "high.slow", name: "High Frequency Slow Rate", offset: 4, range: [0, 125], param: "01 00 00 12", enum: efx_rate, group: "Horn" }
+        - { id: "high.fast", name: "High Frequency Fast Rate", offset: 5, range: [0, 125], param: "01 00 00 13", enum: efx_rate, group: "Horn" }
+        - { id: "high.accel", name: "High Frequency Acceleration", offset: 6, range: [0, 15], param: "01 00 00 14", group: "Horn" }
+        - { id: "high.level", name: "High Frequency Level", offset: 7, range: [0, 127], param: "01 00 00 15", group: "Horn" }
+        - { id: "separation", name: "Separation", offset: 8, range: [0, 127], param: "01 00 00 16" }
+        - { id: "speed", name: "Speed", offset: 9, range: [0, 1], param: "01 00 00 17", enum: efx_speed }
+        - { id: "level", name: "Output Level", offset: 10, range: [0, 127], param: "01 00 00 18" }
+    - values: [8]   # 9: Compressor
+      parameters:
+        - { id: "attack", name: "Attack Rate", offset: 0, range: [0, 127], param: "01 00 00 0E" }
+        - { id: "sustain", name: "Sustain Rate", offset: 1, range: [0, 127], param: "01 00 00 0F" }
+        - { id: "post_gain", name: "Post Gain", offset: 2, range: [0, 3], param: "01 00 00 10", enum: efx_post_gain }
+        - { id: "low_gain", name: "Low Gain", offset: 3, range: [0, 30], param: "01 00 00 11", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 4, range: [0, 30], param: "01 00 00 12", display: "signed(value - 15)" }
+        - { id: "pan", name: "Output Pan", offset: 5, range: [0, 127], param: "01 00 00 13", display: "pan_lr(value - 64)" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "01 00 00 14" }
+    - values: [9]   # 10: Limiter
+      parameters:
+        - { id: "threshold", name: "Threshold", offset: 0, range: [0, 127], param: "01 00 00 0E" }
+        - { id: "ratio", name: "Ratio", offset: 1, range: [0, 3], param: "01 00 00 0F", enum: efx_ratio }
+        - { id: "release", name: "Release Time", offset: 2, range: [0, 127], param: "01 00 00 10" }
+        - { id: "post_gain", name: "Post Gain", offset: 3, range: [0, 3], param: "01 00 00 11", enum: efx_post_gain }
+        - { id: "low_gain", name: "Low Gain", offset: 4, range: [0, 30], param: "01 00 00 12", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 5, range: [0, 30], param: "01 00 00 13", display: "signed(value - 15)" }
+        - { id: "pan", name: "Output Pan", offset: 6, range: [0, 127], param: "01 00 00 14", display: "pan_lr(value - 64)" }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "01 00 00 15" }
+    - values: [10]   # 11: Hexa-Chorus
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_predelay }
+        - { id: "rate", name: "Chorus Rate", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_rate }
+        - { id: "depth", name: "Chorus Depth", offset: 2, range: [0, 127], param: "01 00 00 10" }
+        - { id: "delay_dev", name: "Pre Delay Deviation", offset: 3, range: [0, 20], param: "01 00 00 11" }
+        - { id: "depth_dev", name: "Depth Deviation", offset: 4, range: [0, 40], param: "01 00 00 12", display: "signed(value - 20)" }
+        - { id: "pan_dev", name: "Pan Deviation", offset: 5, range: [0, 20], param: "01 00 00 13" }
+        - { id: "balance", name: "Effect Balance", offset: 6, range: [0, 100], param: "01 00 00 14", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "01 00 00 15" }
+    - values: [11]   # 12: Tremolo-Chorus
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_predelay }
+        - { id: "rate", name: "Chorus Rate", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_rate }
+        - { id: "depth", name: "Chorus Depth", offset: 2, range: [0, 127], param: "01 00 00 10" }
+        - { id: "phase", name: "Chorus Phase", offset: 3, range: [0, 90], param: "01 00 00 11", display: "value * 2" }
+        - { id: "tremolo_rate", name: "Tremolo Rate", offset: 4, range: [0, 125], param: "01 00 00 12", enum: efx_rate }
+        - { id: "tremolo_sep", name: "Tremolo Separation", offset: 5, range: [0, 127], param: "01 00 00 13" }
+        - { id: "balance", name: "Effect Balance", offset: 6, range: [0, 100], param: "01 00 00 14", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "01 00 00 15" }
+    - values: [12]   # 13: Space-D
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_predelay }
+        - { id: "rate", name: "Chorus Rate", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_rate }
+        - { id: "depth", name: "Chorus Depth", offset: 2, range: [0, 127], param: "01 00 00 10" }
+        - { id: "phase", name: "Phase", offset: 3, range: [0, 90], param: "01 00 00 11", display: "value * 2" }
+        - { id: "low_gain", name: "Low Gain", offset: 4, range: [0, 30], param: "01 00 00 12", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 5, range: [0, 30], param: "01 00 00 13", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 6, range: [0, 100], param: "01 00 00 14", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "01 00 00 15" }
+    - values: [13]   # 14: Stereo-Chorus
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_predelay }
+        - { id: "rate", name: "Chorus Rate", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_rate }
+        - { id: "depth", name: "Chorus Depth", offset: 2, range: [0, 127], param: "01 00 00 10" }
+        - { id: "phase", name: "Phase", offset: 3, range: [0, 90], param: "01 00 00 11", display: "value * 2" }
+        - { id: "filter", name: "Filter Type", offset: 4, range: [0, 2], param: "01 00 00 12", enum: efx_filter }
+        - { id: "cutoff", name: "Cutoff Frequency", offset: 5, range: [0, 16], param: "01 00 00 13", enum: efx_cutoff }
+        - { id: "low_gain", name: "Low Gain", offset: 6, range: [0, 30], param: "01 00 00 14", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 7, range: [0, 30], param: "01 00 00 15", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 8, range: [0, 100], param: "01 00 00 16", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 9, range: [0, 127], param: "01 00 00 17" }
+    - values: [14]   # 15: Stereo-Flanger
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_predelay }
+        - { id: "rate", name: "LFO Rate", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_rate }
+        - { id: "depth", name: "LFO Depth", offset: 2, range: [0, 127], param: "01 00 00 10" }
+        - { id: "feedback", name: "Feedback", offset: 3, range: [0, 98], param: "01 00 00 11", display: "signed((value - 49) * 2)" }
+        - { id: "phase", name: "Phase", offset: 4, range: [0, 90], param: "01 00 00 12", display: "value * 2" }
+        - { id: "filter", name: "Filter Type", offset: 5, range: [0, 2], param: "01 00 00 13", enum: efx_filter }
+        - { id: "cutoff", name: "Cutoff Frequency", offset: 6, range: [0, 16], param: "01 00 00 14", enum: efx_cutoff }
+        - { id: "low_gain", name: "Low Gain", offset: 7, range: [0, 30], param: "01 00 00 15", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 8, range: [0, 30], param: "01 00 00 16", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 9, range: [0, 100], param: "01 00 00 17", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 10, range: [0, 127], param: "01 00 00 18" }
+    - values: [15]   # 16: Step-Flanger
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_predelay }
+        - { id: "rate", name: "LFO Rate", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_rate }
+        - { id: "depth", name: "LFO Depth", offset: 2, range: [0, 127], param: "01 00 00 10" }
+        - { id: "feedback", name: "Feedback", offset: 3, range: [0, 98], param: "01 00 00 11", display: "signed((value - 49) * 2)" }
+        - { id: "phase", name: "Phase", offset: 4, range: [0, 90], param: "01 00 00 12", display: "value * 2" }
+        - { id: "step_rate", name: "Step Rate", offset: 5, range: [0, 127], param: "01 00 00 13" }
+        - { id: "low_gain", name: "Low Gain", offset: 6, range: [0, 30], param: "01 00 00 14", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 7, range: [0, 30], param: "01 00 00 15", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 8, range: [0, 100], param: "01 00 00 16", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 9, range: [0, 127], param: "01 00 00 17" }
+    - values: [16]   # 17: Stereo-Delay
+      parameters:
+        - { id: "delay_l", name: "Delay Time Left", offset: 0, range: [0, 126], param: "01 00 00 0E", enum: efx_delay }
+        - { id: "delay_r", name: "Delay Time Right", offset: 1, range: [0, 126], param: "01 00 00 0F", enum: efx_delay }
+        - { id: "feedback", name: "Feedback", offset: 2, range: [0, 98], param: "01 00 00 10", display: "signed((value - 49) * 2)" }
+        - { id: "fb_mode", name: "Feedback Mode", offset: 3, range: [0, 1], param: "01 00 00 11", enum: efx_fb_mode }
+        - { id: "phase_l", name: "Phase Left", offset: 4, range: [0, 1], param: "01 00 00 12", enum: efx_phase }
+        - { id: "phase_r", name: "Phase Right", offset: 5, range: [0, 1], param: "01 00 00 13", enum: efx_phase }
+        - { id: "hf_damp", name: "HF Damp", offset: 6, range: [0, 17], param: "01 00 00 14", enum: hf_damp }
+        - { id: "low_gain", name: "Low Gain", offset: 7, range: [0, 30], param: "01 00 00 15", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 8, range: [0, 30], param: "01 00 00 16", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 9, range: [0, 100], param: "01 00 00 17", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 10, range: [0, 127], param: "01 00 00 18" }
+    - values: [17]   # 18: Modulation-Delay
+      parameters:
+        - { id: "delay_l", name: "Delay Time Left", offset: 0, range: [0, 126], param: "01 00 00 0E", enum: efx_delay }
+        - { id: "delay_r", name: "Delay Time Right", offset: 1, range: [0, 126], param: "01 00 00 0F", enum: efx_delay }
+        - { id: "feedback", name: "Feedback", offset: 2, range: [0, 98], param: "01 00 00 10", display: "signed((value - 49) * 2)" }
+        - { id: "fb_mode", name: "Feedback Mode", offset: 3, range: [0, 1], param: "01 00 00 11", enum: efx_fb_mode }
+        - { id: "rate", name: "Modulation Rate", offset: 4, range: [0, 125], param: "01 00 00 12", enum: efx_rate }
+        - { id: "depth", name: "Modulation Depth", offset: 5, range: [0, 127], param: "01 00 00 13" }
+        - { id: "phase", name: "Phase", offset: 6, range: [0, 90], param: "01 00 00 14", display: "value * 2" }
+        - { id: "hf_damp", name: "HF Damp", offset: 7, range: [0, 17], param: "01 00 00 15", enum: hf_damp }
+        - { id: "low_gain", name: "Low Gain", offset: 8, range: [0, 30], param: "01 00 00 16", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 9, range: [0, 30], param: "01 00 00 17", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 10, range: [0, 100], param: "01 00 00 18", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 11, range: [0, 127], param: "01 00 00 19" }
+    - values: [18]   # 19: Triple-Tap-Delay
+      parameters:
+        - { id: "delay_c", name: "Delay Time Center", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_tap_delay }
+        - { id: "delay_l", name: "Delay Time Left", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_tap_delay }
+        - { id: "delay_r", name: "Delay Time Right", offset: 2, range: [0, 125], param: "01 00 00 10", enum: efx_tap_delay }
+        - { id: "feedback", name: "Feedback", offset: 3, range: [0, 98], param: "01 00 00 11", display: "signed((value - 49) * 2)" }
+        - { id: "level_c", name: "Center Level", offset: 4, range: [0, 127], param: "01 00 00 12" }
+        - { id: "level_l", name: "Left Level", offset: 5, range: [0, 127], param: "01 00 00 13" }
+        - { id: "level_r", name: "Right Level", offset: 6, range: [0, 127], param: "01 00 00 14" }
+        - { id: "hf_damp", name: "HF Damp", offset: 7, range: [0, 17], param: "01 00 00 15", enum: hf_damp }
+        - { id: "low_gain", name: "Low Gain", offset: 8, range: [0, 30], param: "01 00 00 16", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 9, range: [0, 30], param: "01 00 00 17", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 10, range: [0, 100], param: "01 00 00 18", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 11, range: [0, 127], param: "01 00 00 19" }
+    - values: [19]   # 20: Quadruple-Tap-Delay
+      parameters:
+        - { id: "delay1", name: "Delay Time 1", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_tap_delay }
+        - { id: "delay2", name: "Delay Time 2", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_tap_delay }
+        - { id: "delay3", name: "Delay Time 3", offset: 2, range: [0, 125], param: "01 00 00 10", enum: efx_tap_delay }
+        - { id: "delay4", name: "Delay Time 4", offset: 3, range: [0, 125], param: "01 00 00 11", enum: efx_tap_delay }
+        - { id: "level1", name: "Level 1", offset: 4, range: [0, 127], param: "01 00 00 12" }
+        - { id: "level2", name: "Level 2", offset: 5, range: [0, 127], param: "01 00 00 13" }
+        - { id: "level3", name: "Level 3", offset: 6, range: [0, 127], param: "01 00 00 14" }
+        - { id: "level4", name: "Level 4", offset: 7, range: [0, 127], param: "01 00 00 15" }
+        - { id: "feedback", name: "Feedback", offset: 8, range: [0, 98], param: "01 00 00 16", display: "signed((value - 49) * 2)" }
+        - { id: "hf_damp", name: "HF Damp", offset: 9, range: [0, 17], param: "01 00 00 17", enum: hf_damp }
+        - { id: "balance", name: "Effect Balance", offset: 10, range: [0, 100], param: "01 00 00 18", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 11, range: [0, 127], param: "01 00 00 19" }
+    - values: [20]   # 21: Time-Control-Delay
+      parameters:
+        - { id: "delay", name: "Delay Time", offset: 0, range: [0, 120], param: "01 00 00 0E", enum: efx_tc_delay }
+        - { id: "accel", name: "Acceleration", offset: 1, range: [0, 15], param: "01 00 00 0F" }
+        - { id: "feedback", name: "Feedback", offset: 2, range: [0, 98], param: "01 00 00 10", display: "signed((value - 49) * 2)" }
+        - { id: "pan", name: "Output Pan", offset: 3, range: [0, 127], param: "01 00 00 11", display: "pan_lr(value - 64)" }
+        - { id: "hf_damp", name: "HF Damp", offset: 4, range: [0, 17], param: "01 00 00 12", enum: hf_damp }
+        - { id: "low_gain", name: "Low Gain", offset: 5, range: [0, 30], param: "01 00 00 13", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 6, range: [0, 30], param: "01 00 00 14", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 7, range: [0, 100], param: "01 00 00 15", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 8, range: [0, 127], param: "01 00 00 16" }
+    - values: [21]   # 22: 2Voice-Pitch-Shifter
+      parameters:
+        - { id: "a.coarse", name: "Coarse Pitch A", offset: 0, range: [0, 36], param: "01 00 00 0E", display: "signed(value - 24)", group: "Voice A" }
+        - { id: "a.fine", name: "Fine Pitch A", offset: 1, range: [0, 100], param: "01 00 00 0F", display: "signed((value - 50) * 2)", group: "Voice A" }
+        - { id: "a.pan", name: "Output Pan A", offset: 2, range: [0, 127], param: "01 00 00 10", display: "pan_lr(value - 64)", group: "Voice A" }
+        - { id: "a.pre_delay", name: "Pre Delay Time A", offset: 3, range: [0, 126], param: "01 00 00 11", enum: efx_delay, group: "Voice A" }
+        - { id: "b.coarse", name: "Coarse Pitch B", offset: 4, range: [0, 36], param: "01 00 00 12", display: "signed(value - 24)", group: "Voice B" }
+        - { id: "b.fine", name: "Fine Pitch B", offset: 5, range: [0, 100], param: "01 00 00 13", display: "signed((value - 50) * 2)", group: "Voice B" }
+        - { id: "b.pan", name: "Output Pan B", offset: 6, range: [0, 127], param: "01 00 00 14", display: "pan_lr(value - 64)", group: "Voice B" }
+        - { id: "b.pre_delay", name: "Pre Delay Time B", offset: 7, range: [0, 126], param: "01 00 00 15", enum: efx_delay, group: "Voice B" }
+        - { id: "mode", name: "Pitch Shift Mode", offset: 8, range: [0, 4], param: "01 00 00 16", display: "value + 1" }
+        - { id: "ab_balance", name: "Level Balance", offset: 9, range: [0, 100], param: "01 00 00 17", enum: efx_ab_balance }
+        - { id: "balance", name: "Effect Balance", offset: 10, range: [0, 100], param: "01 00 00 18", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 11, range: [0, 127], param: "01 00 00 19" }
+    - values: [22]   # 23: Fbk-Pitch-Shifter
+      parameters:
+        - { id: "coarse", name: "Coarse Pitch", offset: 0, range: [0, 36], param: "01 00 00 0E", display: "signed(value - 24)" }
+        - { id: "fine", name: "Fine Pitch", offset: 1, range: [0, 100], param: "01 00 00 0F", display: "signed((value - 50) * 2)" }
+        - { id: "pan", name: "Output Pan", offset: 2, range: [0, 127], param: "01 00 00 10", display: "pan_lr(value - 64)" }
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 3, range: [0, 126], param: "01 00 00 11", enum: efx_delay }
+        - { id: "mode", name: "Pitch Shift Mode", offset: 4, range: [0, 4], param: "01 00 00 12", display: "value + 1" }
+        - { id: "feedback", name: "Feedback", offset: 5, range: [0, 98], param: "01 00 00 13", display: "signed((value - 49) * 2)" }
+        - { id: "low_gain", name: "Low Gain", offset: 6, range: [0, 30], param: "01 00 00 14", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 7, range: [0, 30], param: "01 00 00 15", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 8, range: [0, 100], param: "01 00 00 16", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 9, range: [0, 127], param: "01 00 00 17" }
+    - values: [23]   # 24: Reverb
+      parameters:
+        - { id: "type", name: "Reverb Type", offset: 0, range: [0, 5], param: "01 00 00 0E", enum: efx_reverb }
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_predelay }
+        - { id: "time", name: "Reverb Time", offset: 2, range: [0, 127], param: "01 00 00 10" }
+        - { id: "hf_damp", name: "HF Damp", offset: 3, range: [0, 17], param: "01 00 00 11", enum: hf_damp }
+        - { id: "low_gain", name: "Low Gain", offset: 4, range: [0, 30], param: "01 00 00 12", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 5, range: [0, 30], param: "01 00 00 13", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 6, range: [0, 100], param: "01 00 00 14", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "01 00 00 15" }
+    - values: [24]   # 25: Gate-Reverb
+      parameters:
+        - { id: "type", name: "Reverb Type", offset: 0, range: [0, 3], param: "01 00 00 0E", enum: efx_gate_reverb }
+        - { id: "pre_delay", name: "Pre Delay Time", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_predelay }
+        - { id: "gate_time", name: "Gate Time", offset: 2, range: [0, 99], param: "01 00 00 10", display: "value * 5 + 5" }
+        - { id: "low_gain", name: "Low Gain", offset: 3, range: [0, 30], param: "01 00 00 11", display: "signed(value - 15)" }
+        - { id: "high_gain", name: "High Gain", offset: 4, range: [0, 30], param: "01 00 00 12", display: "signed(value - 15)" }
+        - { id: "balance", name: "Effect Balance", offset: 5, range: [0, 100], param: "01 00 00 13", enum: efx_balance }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "01 00 00 14" }
+    - values: [25, 28]   # 26, 29: Overdrive/Distortion->Chorus
+      parameters:
+        - { id: "drive", name: "Drive", offset: 0, range: [0, 127], param: "01 00 00 0E", group: "Drive" }
+        - { id: "drive_pan", name: "Drive Pan", offset: 1, range: [0, 127], param: "01 00 00 0F", display: "pan_lr(value - 64)", group: "Drive" }
+        - { id: "chorus.pre_delay", name: "Chorus Pre Delay", offset: 2, range: [0, 125], param: "01 00 00 10", enum: efx_predelay, group: "Chorus" }
+        - { id: "chorus.rate", name: "Chorus Rate", offset: 3, range: [0, 125], param: "01 00 00 11", enum: efx_rate, group: "Chorus" }
+        - { id: "chorus.depth", name: "Chorus Depth", offset: 4, range: [0, 127], param: "01 00 00 12", group: "Chorus" }
+        - { id: "chorus.balance", name: "Chorus Balance", offset: 5, range: [0, 100], param: "01 00 00 13", enum: efx_balance, group: "Chorus" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "01 00 00 14" }
+    - values: [26, 29]   # 27, 30: Overdrive/Distortion->Flanger
+      parameters:
+        - { id: "drive", name: "Drive", offset: 0, range: [0, 127], param: "01 00 00 0E", group: "Drive" }
+        - { id: "drive_pan", name: "Drive Pan", offset: 1, range: [0, 127], param: "01 00 00 0F", display: "pan_lr(value - 64)", group: "Drive" }
+        - { id: "flanger.pre_delay", name: "Flanger Pre Delay", offset: 2, range: [0, 125], param: "01 00 00 10", enum: efx_predelay, group: "Flanger" }
+        - { id: "flanger.rate", name: "Flanger Rate", offset: 3, range: [0, 125], param: "01 00 00 11", enum: efx_rate, group: "Flanger" }
+        - { id: "flanger.depth", name: "Flanger Depth", offset: 4, range: [0, 127], param: "01 00 00 12", group: "Flanger" }
+        - { id: "flanger.feedback", name: "Flanger Feedback", offset: 5, range: [0, 98], param: "01 00 00 13", display: "signed((value - 49) * 2)", group: "Flanger" }
+        - { id: "flanger.balance", name: "Flanger Balance", offset: 6, range: [0, 100], param: "01 00 00 14", enum: efx_balance, group: "Flanger" }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "01 00 00 15" }
+    - values: [27, 30]   # 28, 31: Overdrive/Distortion->Delay
+      parameters:
+        - { id: "drive", name: "Drive", offset: 0, range: [0, 127], param: "01 00 00 0E", group: "Drive" }
+        - { id: "drive_pan", name: "Drive Pan", offset: 1, range: [0, 127], param: "01 00 00 0F", display: "pan_lr(value - 64)", group: "Drive" }
+        - { id: "delay.time", name: "Delay Time", offset: 2, range: [0, 126], param: "01 00 00 10", enum: efx_delay, group: "Delay" }
+        - { id: "delay.feedback", name: "Delay Feedback", offset: 3, range: [0, 98], param: "01 00 00 11", display: "signed((value - 49) * 2)", group: "Delay" }
+        - { id: "delay.hf_damp", name: "Delay HF Damp", offset: 4, range: [0, 17], param: "01 00 00 12", enum: hf_damp, group: "Delay" }
+        - { id: "delay.balance", name: "Delay Balance", offset: 5, range: [0, 100], param: "01 00 00 13", enum: efx_balance, group: "Delay" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "01 00 00 14" }
+    - values: [31]   # 32: Enhancer->Chorus
+      parameters:
+        - { id: "sens", name: "Sensitivity", offset: 0, range: [0, 127], param: "01 00 00 0E", group: "Enhancer" }
+        - { id: "mix", name: "Mix Level", offset: 1, range: [0, 127], param: "01 00 00 0F", group: "Enhancer" }
+        - { id: "chorus.pre_delay", name: "Chorus Pre Delay", offset: 2, range: [0, 125], param: "01 00 00 10", enum: efx_predelay, group: "Chorus" }
+        - { id: "chorus.rate", name: "Chorus Rate", offset: 3, range: [0, 125], param: "01 00 00 11", enum: efx_rate, group: "Chorus" }
+        - { id: "chorus.depth", name: "Chorus Depth", offset: 4, range: [0, 127], param: "01 00 00 12", group: "Chorus" }
+        - { id: "chorus.balance", name: "Chorus Balance", offset: 5, range: [0, 100], param: "01 00 00 13", enum: efx_balance, group: "Chorus" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "01 00 00 14" }
+    - values: [32]   # 33: Enhancer->Flanger
+      parameters:
+        - { id: "sens", name: "Sensitivity", offset: 0, range: [0, 127], param: "01 00 00 0E", group: "Enhancer" }
+        - { id: "mix", name: "Mix Level", offset: 1, range: [0, 127], param: "01 00 00 0F", group: "Enhancer" }
+        - { id: "flanger.pre_delay", name: "Flanger Pre Delay", offset: 2, range: [0, 125], param: "01 00 00 10", enum: efx_predelay, group: "Flanger" }
+        - { id: "flanger.rate", name: "Flanger Rate", offset: 3, range: [0, 125], param: "01 00 00 11", enum: efx_rate, group: "Flanger" }
+        - { id: "flanger.depth", name: "Flanger Depth", offset: 4, range: [0, 127], param: "01 00 00 12", group: "Flanger" }
+        - { id: "flanger.feedback", name: "Flanger Feedback", offset: 5, range: [0, 98], param: "01 00 00 13", display: "signed((value - 49) * 2)", group: "Flanger" }
+        - { id: "flanger.balance", name: "Flanger Balance", offset: 6, range: [0, 100], param: "01 00 00 14", enum: efx_balance, group: "Flanger" }
+        - { id: "level", name: "Output Level", offset: 7, range: [0, 127], param: "01 00 00 15" }
+    - values: [33]   # 34: Enhancer->Delay
+      parameters:
+        - { id: "sens", name: "Sensitivity", offset: 0, range: [0, 127], param: "01 00 00 0E", group: "Enhancer" }
+        - { id: "mix", name: "Mix Level", offset: 1, range: [0, 127], param: "01 00 00 0F", group: "Enhancer" }
+        - { id: "delay.time", name: "Delay Time", offset: 2, range: [0, 126], param: "01 00 00 10", enum: efx_delay, group: "Delay" }
+        - { id: "delay.feedback", name: "Delay Feedback", offset: 3, range: [0, 98], param: "01 00 00 11", display: "signed((value - 49) * 2)", group: "Delay" }
+        - { id: "delay.hf_damp", name: "Delay HF Damp", offset: 4, range: [0, 17], param: "01 00 00 12", enum: hf_damp, group: "Delay" }
+        - { id: "delay.balance", name: "Delay Balance", offset: 5, range: [0, 100], param: "01 00 00 13", enum: efx_balance, group: "Delay" }
+        - { id: "level", name: "Output Level", offset: 6, range: [0, 127], param: "01 00 00 14" }
+    - values: [34, 37]   # 35, 38: Chorus->Delay, Chorus/Delay
+      parameters:
+        - { id: "chorus.pre_delay", name: "Chorus Pre Delay", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_predelay, group: "Chorus" }
+        - { id: "chorus.rate", name: "Chorus Rate", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_rate, group: "Chorus" }
+        - { id: "chorus.depth", name: "Chorus Depth", offset: 2, range: [0, 127], param: "01 00 00 10", group: "Chorus" }
+        - { id: "chorus.balance", name: "Chorus Balance", offset: 3, range: [0, 100], param: "01 00 00 11", enum: efx_balance, group: "Chorus" }
+        - { id: "delay.time", name: "Delay Time", offset: 4, range: [0, 126], param: "01 00 00 12", enum: efx_delay, group: "Delay" }
+        - { id: "delay.feedback", name: "Delay Feedback", offset: 5, range: [0, 98], param: "01 00 00 13", display: "signed((value - 49) * 2)", group: "Delay" }
+        - { id: "delay.hf_damp", name: "Delay HF Damp", offset: 6, range: [0, 17], param: "01 00 00 14", enum: hf_damp, group: "Delay" }
+        - { id: "delay.balance", name: "Delay Balance", offset: 7, range: [0, 100], param: "01 00 00 15", enum: efx_balance, group: "Delay" }
+        - { id: "level", name: "Output Level", offset: 8, range: [0, 127], param: "01 00 00 16" }
+    - values: [35, 38]   # 36, 39: Flanger->Delay, Flanger/Delay
+      parameters:
+        - { id: "flanger.pre_delay", name: "Flanger Pre Delay", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_predelay, group: "Flanger" }
+        - { id: "flanger.rate", name: "Flanger Rate", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_rate, group: "Flanger" }
+        - { id: "flanger.depth", name: "Flanger Depth", offset: 2, range: [0, 127], param: "01 00 00 10", group: "Flanger" }
+        - { id: "flanger.feedback", name: "Flanger Feedback", offset: 3, range: [0, 98], param: "01 00 00 11", display: "signed((value - 49) * 2)", group: "Flanger" }
+        - { id: "flanger.balance", name: "Flanger Balance", offset: 4, range: [0, 100], param: "01 00 00 12", enum: efx_balance, group: "Flanger" }
+        - { id: "delay.time", name: "Delay Time", offset: 5, range: [0, 126], param: "01 00 00 13", enum: efx_delay, group: "Delay" }
+        - { id: "delay.feedback", name: "Delay Feedback", offset: 6, range: [0, 98], param: "01 00 00 14", display: "signed((value - 49) * 2)", group: "Delay" }
+        - { id: "delay.hf_damp", name: "Delay HF Damp", offset: 7, range: [0, 17], param: "01 00 00 15", enum: hf_damp, group: "Delay" }
+        - { id: "delay.balance", name: "Delay Balance", offset: 8, range: [0, 100], param: "01 00 00 16", enum: efx_balance, group: "Delay" }
+        - { id: "level", name: "Output Level", offset: 9, range: [0, 127], param: "01 00 00 17" }
+    - values: [36, 39]   # 37, 40: Chorus->Flanger, Chorus/Flanger
+      parameters:
+        - { id: "chorus.pre_delay", name: "Chorus Pre Delay", offset: 0, range: [0, 125], param: "01 00 00 0E", enum: efx_predelay, group: "Chorus" }
+        - { id: "chorus.rate", name: "Chorus Rate", offset: 1, range: [0, 125], param: "01 00 00 0F", enum: efx_rate, group: "Chorus" }
+        - { id: "chorus.depth", name: "Chorus Depth", offset: 2, range: [0, 127], param: "01 00 00 10", group: "Chorus" }
+        - { id: "chorus.balance", name: "Chorus Balance", offset: 3, range: [0, 100], param: "01 00 00 11", enum: efx_balance, group: "Chorus" }
+        - { id: "flanger.pre_delay", name: "Flanger Pre Delay", offset: 4, range: [0, 125], param: "01 00 00 12", enum: efx_predelay, group: "Flanger" }
+        - { id: "flanger.rate", name: "Flanger Rate", offset: 5, range: [0, 125], param: "01 00 00 13", enum: efx_rate, group: "Flanger" }
+        - { id: "flanger.depth", name: "Flanger Depth", offset: 6, range: [0, 127], param: "01 00 00 14", group: "Flanger" }
+        - { id: "flanger.feedback", name: "Flanger Feedback", offset: 7, range: [0, 98], param: "01 00 00 15", display: "signed((value - 49) * 2)", group: "Flanger" }
+        - { id: "flanger.balance", name: "Flanger Balance", offset: 8, range: [0, 100], param: "01 00 00 16", enum: efx_balance, group: "Flanger" }
+        - { id: "level", name: "Output Level", offset: 9, range: [0, 127], param: "01 00 00 17" }
+
+banks:
+  patches:      { label: "User Patches (128)",     patch: patch,       area: patch_memory,       slot_names: "USER:{index + 1:03}" }
+  performances: { label: "User Performances (32)", patch: performance, area: performance_memory, slot_names: "USER:{index + 1:02}" }
+  rhythm_sets:  { label: "User Rhythm Sets (2)",   patch: rhythm_set,  area: rhythm_memory,      slot_names: "USER:{index + 1}" }
+
+enums:
+  off_on: ["Off", "On"]
+  ctl_src11: ["Off", "Sys-Ctrl1", "Sys-Ctrl2", "Modulation", "Breath", "Foot", "Volume", "Pan", "Expression", "Bender", "Aftertouch"]
+  ctl_src16: ["Off", "Sys-Ctrl1", "Sys-Ctrl2", "Modulation", "Breath", "Foot", "Volume", "Pan", "Expression", "Bender", "Aftertouch", "LFO1", "LFO2", "Velocity", "Keyfollow", "Playmate"]
+  ctl_dest: ["Off", "PCH", "CUT", "RES", "LEV", "PAN", "MIX", "CHO", "REV", "PL1", "PL2", "FL1", "FL2", "AL1", "AL2", "pL1", "pL2", "L1R", "L2R"]
+  hold_peak: ["Off", "Hold", "Peak"]
+  sens14: ["-100", "-70", "-50", "-40", "-30", "-20", "-10", "0", "+10", "+20", "+30", "+40", "+50", "+70", "+100"]
+  kf16: ["-100", "-70", "-50", "-30", "-10", "0", "+10", "+20", "+30", "+40", "+50", "+70", "+100", "+120", "+150", "+200"]
+  random_pitch: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100", "200", "300", "400", "500", "600", "700", "800", "900", "1000", "1100", "1200"]
+  efx_type: ["Stereo-EQ", "Overdrive", "Distortion", "Phaser", "Spectrum", "Enhancer", "Auto-Wah", "Rotary", "Compressor", "Limiter", "Hexa-Chorus", "Tremolo-Chorus", "Space-D", "Stereo-Chorus", "Stereo-Flanger", "Step-Flanger", "Stereo-Delay", "Modulation-Delay", "Triple-Tap-Delay", "Quadruple-Tap-Delay", "Time-Control-Delay", "2Voice-Pitch-Shifter", "Fbk-Pitch-Shifter", "Reverb", "Gate-Reverb", "Overdrive->Chorus", "Overdrive->Flanger", "Overdrive->Delay", "Distortion->Chorus", "Distortion->Flanger", "Distortion->Delay", "Enhancer->Chorus", "Enhancer->Flanger", "Enhancer->Delay", "Chorus->Delay", "Flanger->Delay", "Chorus->Flanger", "Chorus/Delay", "Flanger/Delay", "Chorus/Flanger"]
+  efx_out: ["Mix", "Output1", "Output2"]
+  chorus_out: ["Mix", "Reverb", "Mix+Rev"]
+  reverb_type: ["Room1", "Room2", "Stage1", "Stage2", "Hall1", "Hall2", "Delay", "Pan-Dly"]
+  hf_damp: ["200 Hz", "250 Hz", "315 Hz", "400 Hz", "500 Hz", "630 Hz", "800 Hz", "1000 Hz", "1250 Hz", "1600 Hz", "2000 Hz", "2500 Hz", "3150 Hz", "4000 Hz", "5000 Hz", "6300 Hz", "8000 Hz", "Bypass"]
+  patch_group: ["User", "PCM", "Exp"]
+  wave_group: ["Int", "PCM", "Exp"]
+  int_group: ["0", "INT-A", "INT-B"]
+  int_a_waves: ["001 Ac Piano1 A", "002 Ac Piano1 B", "003 Ac Piano1 C", "004 Ac Piano2 pA", "005 Ac Piano2 pB", "006 Ac Piano2 pC", "007 Ac Piano2 fA", "008 Ac Piano2 fB", "009 Ac Piano2 fC", "010 Piano Thump", "011 Piano Up TH", "012 MKS-20 P3 A", "013 MKS-20 P3 B", "014 MKS-20 P3 C", "015 SA Rhodes 1A", "016 SA Rhodes 1B", "017 SA Rhodes 1C", "018 SA Rhodes 2A", "019 SA Rhodes 2B", "020 SA Rhodes 2C", "021 E.Piano 1A", "022 E.Piano 1B", "023 E.Piano 1C", "024 E.Piano 2A", "025 E.Piano 2B", "026 E.Piano 2C", "027 E.Piano 3A", "028 E.Piano 3B", "029 E.Piano 3C", "030 MK-80 EP A", "031 MK-80 EP B", "032 MK-80 EP C", "033 D-50 EP A", "034 D-50 EP B", "035 D-50 EP C", "036 Celesta", "037 Music Box", "038 Clav 1A", "039 Clav 1B", "040 Clav 1C", "041 Organ 1", "042 Jazz Organ 1", "043 Jazz Organ 2", "044 Organ 2", "045 Organ 3", "046 Organ 4", "047 Rock Organ", "048 Dist. Organ", "049 Rot.Org Slw", "050 Rot.Org Fst", "051 Pipe Organ", "052 Nylon Gtr A", "053 Nylon Gtr B", "054 Nylon Gtr C", "055 6-Str Gtr A", "056 6-Str Gtr B", "057 6-Str Gtr C", "058 Gtr Harm A", "059 Gtr Harm B", "060 Gtr Harm C", "061 Comp Gtr A", "062 Comp Gtr B", "063 Comp Gtr C", "064 Comp Gtr A+", "065 Mute Gtr 1", "066 Mute Gtr 2A", "067 Mute Gtr 2B", "068 Mute Gtr 2C", "069 Pop Strat A", "070 Pop Strat B", "071 Pop Strat C", "072 Jazz Gtr A", "073 Jazz Gtr B", "074 Jazz Gtr C", "075 JC Strat A", "076 JC Strat B", "077 JC Strat C", "078 JC Strat A+", "079 JC Strat B+", "080 JC Strat C+", "081 Clean Gtr A", "082 Clean Gtr B", "083 Clean Gtr C", "084 Stratus A", "085 Stratus B", "086 Stratus C", "087 OD Gtr A", "088 OD Gtr B", "089 OD Gtr C", "090 OD Gtr A+", "091 Heavy Gtr A", "092 Heavy Gtr B", "093 Heavy Gtr C", "094 Heavy Gtr A+", "095 Heavy Gtr B+", "096 Heavy Gtr C+", "097 PowerChord A", "098 PowerChord B", "099 PowerChord C", "100 EG Harm", "101 Gt.FretNoise", "102 Syn Gtr A", "103 Syn Gtr B", "104 Syn Gtr C", "105 Harp 1A", "106 Harp 1B", "107 Harp 1C", "108 Banjo A", "109 Banjo B", "110 Banjo C", "111 Sitar A", "112 Sitar B", "113 Sitar C", "114 Dulcimer A", "115 Dulcimer B", "116 Dulcimer C", "117 Shamisen A", "118 Shamisen B", "119 Shamisen C", "120 Koto A", "121 Koto B", "122 Koto C", "123 Pick Bass A", "124 Pick Bass B", "125 Pick Bass C", "126 Fingerd Bs A", "127 Fingerd Bs B", "128 Fingerd Bs C", "129 E.Bass", "130 Fretless A", "131 Fretless B", "132 Fretless C", "133 UprightBs 1", "134 UprightBs 2A", "135 UprightBs 2B", "136 UprightBs 2C", "137 Slap Bass 1", "138 Slap & Pop", "139 Slap Bass 2", "140 Slap Bass 3", "141 Jz.Bs Thumb", "142 Jz.Bs Slap 1", "143 Jz.Bs Slap 2", "144 Jz.Bs Slap 3", "145 Jz.Bs Pop", "146 Syn Bass A", "147 Syn Bass C", "148 Mini Bs 1A", "149 Mini Bs 1B", "150 Mini Bs 1C", "151 Mini Bs 2", "152 Mini Bs 2+", "153 MC-202 Bs A", "154 MC-202 Bs B", "155 MC-202 Bs C", "156 Flute 1A", "157 Flute 1B", "158 Flute 1C", "159 Blow Pipe", "160 Bottle", "161 Shakuhachi", "162 Clarinet A", "163 Clarinet B", "164 Clarinet C", "165 Oboe mf A", "166 Oboe mf B", "167 Oboe mf C", "168 Sop.Sax mf A", "169 Sop.Sax mf B", "170 Sop.Sax mf C", "171 Alto Sax 1A", "172 Alto Sax 1B", "173 Alto Sax 1C", "174 Tenor Sax A", "175 Tenor Sax B", "176 Tenor Sax C", "177 Bari.Sax f A", "178 Bari.Sax f B", "179 Bari.Sax f C", "180 Harmonica A", "181 Harmonica B", "182 Harmonica C", "183 Chanter", "184 Tpt Sect. A", "185 Tpt Sect. B", "186 Tpt Sect. C", "187 Trumpet 1A", "188 Trumpet 1B", "189 Trumpet 1C", "190 Trumpet 2A", "191 Trumpet 2B", "192 Trumpet 2C", "193 HarmonMute1A", "194 HarmonMute1B", "195 HarmonMute1C", "196 Trombone 1", "197 French 1A", "198 French 1C", "199 F.Horns A", "200 F.Horns B", "201 F.Horns C", "202 Violin A", "203 Violin B", "204 Violin C", "205 Cello A", "206 Cello B", "207 Cello C", "208 ST.Strings-R", "209 ST.Strings-L", "210 MonoStringsA", "211 MonoStringsC", "212 Pizz", "213 JP Strings1A", "214 JP Strings1B", "215 JP Strings1C", "216 JP Strings2A", "217 JP Strings2B", "218 JP Strings2C", "219 Soft Pad A", "220 Soft Pad B", "221 Soft Pad C", "222 Fantasynth A", "223 Fantasynth B", "224 Fantasynth C", "225 D-50 HeavenA", "226 D-50 HeavenB", "227 D-50 HeavenC", "228 Fine Wine", "229 D-50 Brass A", "230 D-50 Brass B", "231 D-50 Brass C", "232 D-50 BrassA+", "233 DualSquare A", "234 DualSquare C", "235 DualSquareA+", "236 Pop Voice", "237 Syn Vox 1", "238 Syn Vox 2", "239 Voice Aahs A", "240 Voice Aahs B", "241 Voice Aahs C", "242 Voice Oohs1A", "243 Voice Oohs1B", "244 Voice Oohs1C", "245 Voice Oohs2A", "246 Voice Oohs2B", "247 Voice Oohs2C", "248 Voice Breath", "249 Male Ooh A", "250 Male Ooh B", "251 Male Ooh C", "252 Org Vox A", "253 Org Vox B", "254 Org Vox C", "255 Vox Noise"]
+  int_b_waves: ["001 Kalimba", "002 Marimba Wave", "003 Log Drum", "004 Vibes", "005 Bottle Hit", "006 Glockenspiel", "007 Tubular", "008 Steel Drums", "009 Fanta Bell A", "010 Fanta Bell B", "011 Fanta Bell C", "012 FantaBell A+", "013 Org Bell", "014 Agogo", "015 DIGI Bell 1", "016 DIGI Bell 1+", "017 DIGI Chime", "018 Wave Scan", "019 Wire String", "020 2.2 Bellwave", "021 2.2 Vibwave", "022 Spark VOX", "023 MMM VOX", "024 Lead Wave", "025 Synth Reed", "026 Synth Saw 1", "027 Synth Saw 2", "028 Syn Saw 2inv", "029 Synth Saw 3", "030 JP-8 Saw A", "031 JP-8 Saw B", "032 JP-8 Saw C", "033 P5 Saw A", "034 P5 Saw B", "035 P5 Saw C", "036 D-50 Saw A", "037 D-50 Saw B", "038 D-50 Saw C", "039 Synth Square", "040 JP-8 SquareA", "041 JP-8 SquareB", "042 JP-8 SquareC", "043 Synth Pulse1", "044 Synth Pulse2", "045 Triangle", "046 Sine", "047 Org Click", "048 White Noise", "049 Pink Noise", "050 Metal Wind", "051 Wind Agogo", "052 Feedbackwave", "053 Spectrum", "054 BreathNoise", "055 Rattles", "056 Ice Rain", "057 Tin Wave", "058 Anklungs", "059 Wind Chimes", "060 Orch. Hit", "061 Tekno Hit", "062 Back Hit", "063 Philly Hit", "064 Scratch 1", "065 Scratch 2", "066 Scratch 3", "067 Natural SN1", "068 Natural SN2", "069 Piccolo SN", "070 Ballad SN", "071 SN Roll", "072 808 SN", "073 Brush Slap", "074 Brush Swish", "075 Brush Roll", "076 Dry Stick", "077 Side Stick", "078 Lite Kick", "079 Hybrid Kick1", "080 Hybrid Kick2", "081 Old Kick", "082 Verb Kick", "083 Round Kick", "084 808 Kick", "085 Verb Tom Hi", "086 Verb Tom Lo", "087 Dry Tom Hi", "088 Dry Tom Lo", "089 Cl HiHat 1", "090 Cl HiHat 2", "091 Op HiHat", "092 Pedal HiHat", "093 606 HiHat Cl", "094 606 HiHat Op", "095 808 Claps", "096 Hand Claps", "097 Finger Snaps", "098 Ride 1", "099 Ride 2", "100 Ride Bell 1", "101 Crash 1", "102 China Cym", "103 Cowbell 1", "104 Wood Block", "105 Claves", "106 Bongo Hi", "107 Bongo Lo", "108 Cga Open Hi", "109 Cga Open Lo", "110 Cga Mute Hi", "111 Cga Mute Lo", "112 Cga Slap", "113 Timbale", "114 Cabasa Up", "115 Cabasa Down", "116 Cabasa Cut", "117 Maracas", "118 Long Guiro", "119 Tambourine", "120 Open Triangl", "121 Cuica", "122 Vibraslap", "123 Timpani", "124 Applause", "125 REV Orch.Hit", "126 REV TeknoHit", "127 REV Back Hit", "128 REV PhillHit", "129 REV Steel DR", "130 REV Tin Wave", "131 REV NatrlSN1", "132 REV NatrlSN2", "133 REV PiccloSN", "134 REV BalladSN", "135 REV Side Stk", "136 REV SN  Roll", "137 REV Brush 1", "138 REV Brush 2", "139 REV Brush 3", "140 REV LiteKick", "141 REV HybridK1", "142 REV HybridK2", "143 REV Old Kick", "144 REV Timpani", "145 REV VerbTomH", "146 REV VerbTomL", "147 REV DryTom H", "148 REV DryTom M", "149 REV ClHiHat1", "150 REV ClHiHat2", "151 REV Op HiHat", "152 REV Pedal HH", "153 REV 606HH Cl", "154 REV 606HH Op", "155 REV Ride", "156 REV Cup", "157 REV Crash 1", "158 REV China", "159 REV DrySick", "160 REV RealCLP", "161 REV FingSnap", "162 REV Cowbell", "163 REV WoodBlck", "164 REV Clve", "165 REV Conga", "166 REV Tamb", "167 REV Maracas", "168 REV Guiro", "169 REV Cuica", "170 REV Metro", "171 Loop 1", "172 Loop 2", "173 Loop 3", "174 Loop 4", "175 Loop 5", "176 Loop 6", "177 Loop 7", "178 R8 Click", "179 Metronome 1", "180 Metronome 2", "181 MC500 Beep 1", "182 MC500 Beep 2", "183 Low Saw", "184 Low Saw inv", "185 Low P5 Saw", "186 Low Pulse 1", "187 Low Pulse 2", "188 Low Square", "189 Low Sine", "190 Low Triangle", "191 Low White NZ", "192 Low Pink NZ", "193 DC"]
+  lfo_wave: ["TRI", "SIN", "SAW", "SQR", "TRP", "S&H", "RND", "CHS"]
+  lfo_offset: ["-100", "-50", "0", "+50", "+100"]
+  lfo_fade: ["On-In", "On-Out", "Off-In", "Off-Out"]
+  lfo_sync: ["Off", "Clock", "Tap"]
+  filter_type: ["Off", "LPF", "BPF", "HPF", "PKG"]
+  tone_out: ["Mix", "EFX", "Output1", "Output2"]
+  pedal_src: ["Off", "Hold-1", "Sostenuto", "Soft", "Hold-2"]
+  channel_off: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "Off"]
+  sys_ctl_src: ["CC00", "CC01", "CC02", "CC03", "CC04", "CC05", "CC06", "CC07", "CC08", "CC09", "CC10", "CC11", "CC12", "CC13", "CC14", "CC15", "CC16", "CC17", "CC18", "CC19", "CC20", "CC21", "CC22", "CC23", "CC24", "CC25", "CC26", "CC27", "CC28", "CC29", "CC30", "CC31", "CC32", "CC33", "CC34", "CC35", "CC36", "CC37", "CC38", "CC39", "CC40", "CC41", "CC42", "CC43", "CC44", "CC45", "CC46", "CC47", "CC48", "CC49", "CC50", "CC51", "CC52", "CC53", "CC54", "CC55", "CC56", "CC57", "CC58", "CC59", "CC60", "CC61", "CC62", "CC63", "CC64", "CC65", "CC66", "CC67", "CC68", "CC69", "CC70", "CC71", "CC72", "CC73", "CC74", "CC75", "CC76", "CC77", "CC78", "CC79", "CC80", "CC81", "CC82", "CC83", "CC84", "CC85", "CC86", "CC87", "CC88", "CC89", "CC90", "CC91", "CC92", "CC93", "CC94", "CC95", "Bender", "Aftertouch"]
+  efx_source: ["Perform", "1", "2", "3", "4", "5", "6", "7", "8", "9", "11", "12", "13", "14", "15", "16"]
+  efx_rate: ["0.05 Hz", "0.10 Hz", "0.15 Hz", "0.20 Hz", "0.25 Hz", "0.30 Hz", "0.35 Hz", "0.40 Hz", "0.45 Hz", "0.50 Hz", "0.55 Hz", "0.60 Hz", "0.65 Hz", "0.70 Hz", "0.75 Hz", "0.80 Hz", "0.85 Hz", "0.90 Hz", "0.95 Hz", "1.00 Hz", "1.05 Hz", "1.10 Hz", "1.15 Hz", "1.20 Hz", "1.25 Hz", "1.30 Hz", "1.35 Hz", "1.40 Hz", "1.45 Hz", "1.50 Hz", "1.55 Hz", "1.60 Hz", "1.65 Hz", "1.70 Hz", "1.75 Hz", "1.80 Hz", "1.85 Hz", "1.90 Hz", "1.95 Hz", "2.00 Hz", "2.05 Hz", "2.10 Hz", "2.15 Hz", "2.20 Hz", "2.25 Hz", "2.30 Hz", "2.35 Hz", "2.40 Hz", "2.45 Hz", "2.50 Hz", "2.55 Hz", "2.60 Hz", "2.65 Hz", "2.70 Hz", "2.75 Hz", "2.80 Hz", "2.85 Hz", "2.90 Hz", "2.95 Hz", "3.00 Hz", "3.05 Hz", "3.10 Hz", "3.15 Hz", "3.20 Hz", "3.25 Hz", "3.30 Hz", "3.35 Hz", "3.40 Hz", "3.45 Hz", "3.50 Hz", "3.55 Hz", "3.60 Hz", "3.65 Hz", "3.70 Hz", "3.75 Hz", "3.80 Hz", "3.85 Hz", "3.90 Hz", "3.95 Hz", "4.00 Hz", "4.05 Hz", "4.10 Hz", "4.15 Hz", "4.20 Hz", "4.25 Hz", "4.30 Hz", "4.35 Hz", "4.40 Hz", "4.45 Hz", "4.50 Hz", "4.55 Hz", "4.60 Hz", "4.65 Hz", "4.70 Hz", "4.75 Hz", "4.80 Hz", "4.85 Hz", "4.90 Hz", "4.95 Hz", "5.0 Hz", "5.1 Hz", "5.2 Hz", "5.3 Hz", "5.4 Hz", "5.5 Hz", "5.6 Hz", "5.7 Hz", "5.8 Hz", "5.9 Hz", "6.0 Hz", "6.1 Hz", "6.2 Hz", "6.3 Hz", "6.4 Hz", "6.5 Hz", "6.6 Hz", "6.7 Hz", "6.8 Hz", "6.9 Hz", "7.0 Hz", "7.5 Hz", "8.0 Hz", "8.5 Hz", "9.0 Hz", "9.5 Hz", "10.0 Hz"]
+  efx_manual: ["100 Hz", "110 Hz", "120 Hz", "130 Hz", "140 Hz", "150 Hz", "160 Hz", "170 Hz", "180 Hz", "190 Hz", "200 Hz", "210 Hz", "220 Hz", "230 Hz", "240 Hz", "250 Hz", "260 Hz", "270 Hz", "280 Hz", "290 Hz", "300 Hz", "320 Hz", "340 Hz", "360 Hz", "380 Hz", "400 Hz", "420 Hz", "440 Hz", "460 Hz", "480 Hz", "500 Hz", "520 Hz", "540 Hz", "560 Hz", "580 Hz", "600 Hz", "620 Hz", "640 Hz", "660 Hz", "680 Hz", "700 Hz", "720 Hz", "740 Hz", "760 Hz", "780 Hz", "800 Hz", "820 Hz", "840 Hz", "860 Hz", "880 Hz", "900 Hz", "920 Hz", "940 Hz", "960 Hz", "980 Hz", "1000 Hz", "1100 Hz", "1200 Hz", "1300 Hz", "1400 Hz", "1500 Hz", "1600 Hz", "1700 Hz", "1800 Hz", "1900 Hz", "2000 Hz", "2100 Hz", "2200 Hz", "2300 Hz", "2400 Hz", "2500 Hz", "2600 Hz", "2700 Hz", "2800 Hz", "2900 Hz", "3000 Hz", "3100 Hz", "3200 Hz", "3300 Hz", "3400 Hz", "3500 Hz", "3600 Hz", "3700 Hz", "3800 Hz", "3900 Hz", "4000 Hz", "4100 Hz", "4200 Hz", "4300 Hz", "4400 Hz", "4500 Hz", "4600 Hz", "4700 Hz", "4800 Hz", "4900 Hz", "5000 Hz", "5100 Hz", "5200 Hz", "5300 Hz", "5400 Hz", "5500 Hz", "5600 Hz", "5700 Hz", "5800 Hz", "5900 Hz", "6000 Hz", "6100 Hz", "6200 Hz", "6300 Hz", "6400 Hz", "6500 Hz", "6600 Hz", "6700 Hz", "6800 Hz", "6900 Hz", "7000 Hz", "7100 Hz", "7200 Hz", "7300 Hz", "7400 Hz", "7500 Hz", "7600 Hz", "7700 Hz", "7800 Hz", "7900 Hz", "8000 Hz"]
+  efx_predelay: ["0.0 ms", "0.1 ms", "0.2 ms", "0.3 ms", "0.4 ms", "0.5 ms", "0.6 ms", "0.7 ms", "0.8 ms", "0.9 ms", "1.0 ms", "1.1 ms", "1.2 ms", "1.3 ms", "1.4 ms", "1.5 ms", "1.6 ms", "1.7 ms", "1.8 ms", "1.9 ms", "2.0 ms", "2.1 ms", "2.2 ms", "2.3 ms", "2.4 ms", "2.5 ms", "2.6 ms", "2.7 ms", "2.8 ms", "2.9 ms", "3.0 ms", "3.1 ms", "3.2 ms", "3.3 ms", "3.4 ms", "3.5 ms", "3.6 ms", "3.7 ms", "3.8 ms", "3.9 ms", "4.0 ms", "4.1 ms", "4.2 ms", "4.3 ms", "4.4 ms", "4.5 ms", "4.6 ms", "4.7 ms", "4.8 ms", "4.9 ms", "5.0 ms", "5.5 ms", "6.0 ms", "6.5 ms", "7.0 ms", "7.5 ms", "8.0 ms", "8.5 ms", "9.0 ms", "9.5 ms", "10 ms", "11 ms", "12 ms", "13 ms", "14 ms", "15 ms", "16 ms", "17 ms", "18 ms", "19 ms", "20 ms", "21 ms", "22 ms", "23 ms", "24 ms", "25 ms", "26 ms", "27 ms", "28 ms", "29 ms", "30 ms", "31 ms", "32 ms", "33 ms", "34 ms", "35 ms", "36 ms", "37 ms", "38 ms", "39 ms", "40 ms", "41 ms", "42 ms", "43 ms", "44 ms", "45 ms", "46 ms", "47 ms", "48 ms", "49 ms", "50 ms", "52 ms", "54 ms", "56 ms", "58 ms", "60 ms", "62 ms", "64 ms", "66 ms", "68 ms", "70 ms", "72 ms", "74 ms", "76 ms", "78 ms", "80 ms", "82 ms", "84 ms", "86 ms", "88 ms", "90 ms", "92 ms", "94 ms", "96 ms", "98 ms", "100 ms"]
+  efx_delay: ["0.0 ms", "0.1 ms", "0.2 ms", "0.3 ms", "0.4 ms", "0.5 ms", "0.6 ms", "0.7 ms", "0.8 ms", "0.9 ms", "1.0 ms", "1.1 ms", "1.2 ms", "1.3 ms", "1.4 ms", "1.5 ms", "1.6 ms", "1.7 ms", "1.8 ms", "1.9 ms", "2.0 ms", "2.1 ms", "2.2 ms", "2.3 ms", "2.4 ms", "2.5 ms", "2.6 ms", "2.7 ms", "2.8 ms", "2.9 ms", "3.0 ms", "3.1 ms", "3.2 ms", "3.3 ms", "3.4 ms", "3.5 ms", "3.6 ms", "3.7 ms", "3.8 ms", "3.9 ms", "4.0 ms", "4.1 ms", "4.2 ms", "4.3 ms", "4.4 ms", "4.5 ms", "4.6 ms", "4.7 ms", "4.8 ms", "4.9 ms", "5.0 ms", "5.5 ms", "6.0 ms", "6.5 ms", "7.0 ms", "7.5 ms", "8.0 ms", "8.5 ms", "9.0 ms", "9.5 ms", "10 ms", "11 ms", "12 ms", "13 ms", "14 ms", "15 ms", "16 ms", "17 ms", "18 ms", "19 ms", "20 ms", "21 ms", "22 ms", "23 ms", "24 ms", "25 ms", "26 ms", "27 ms", "28 ms", "29 ms", "30 ms", "31 ms", "32 ms", "33 ms", "34 ms", "35 ms", "36 ms", "37 ms", "38 ms", "39 ms", "40 ms", "50 ms", "60 ms", "70 ms", "80 ms", "90 ms", "100 ms", "110 ms", "120 ms", "130 ms", "140 ms", "150 ms", "160 ms", "170 ms", "180 ms", "190 ms", "200 ms", "210 ms", "220 ms", "230 ms", "240 ms", "250 ms", "260 ms", "270 ms", "280 ms", "290 ms", "300 ms", "320 ms", "340 ms", "360 ms", "380 ms", "400 ms", "420 ms", "440 ms", "460 ms", "480 ms", "500 ms"]
+  efx_tap_delay: ["200 ms", "205 ms", "210 ms", "215 ms", "220 ms", "225 ms", "230 ms", "235 ms", "240 ms", "245 ms", "250 ms", "255 ms", "260 ms", "265 ms", "270 ms", "275 ms", "280 ms", "285 ms", "290 ms", "295 ms", "300 ms", "305 ms", "310 ms", "315 ms", "320 ms", "325 ms", "330 ms", "335 ms", "340 ms", "345 ms", "350 ms", "355 ms", "360 ms", "365 ms", "370 ms", "375 ms", "380 ms", "385 ms", "390 ms", "395 ms", "400 ms", "405 ms", "410 ms", "415 ms", "420 ms", "425 ms", "430 ms", "435 ms", "440 ms", "445 ms", "450 ms", "455 ms", "460 ms", "465 ms", "470 ms", "475 ms", "480 ms", "485 ms", "490 ms", "495 ms", "500 ms", "505 ms", "510 ms", "515 ms", "520 ms", "525 ms", "530 ms", "535 ms", "540 ms", "545 ms", "550 ms", "560 ms", "570 ms", "580 ms", "590 ms", "600 ms", "610 ms", "620 ms", "630 ms", "640 ms", "650 ms", "660 ms", "670 ms", "680 ms", "690 ms", "700 ms", "710 ms", "720 ms", "730 ms", "740 ms", "750 ms", "760 ms", "770 ms", "780 ms", "790 ms", "800 ms", "810 ms", "820 ms", "830 ms", "840 ms", "850 ms", "860 ms", "870 ms", "880 ms", "890 ms", "900 ms", "910 ms", "920 ms", "930 ms", "940 ms", "950 ms", "960 ms", "970 ms", "980 ms", "990 ms", "1000 ms", "16th", "8th Triplet", "Dotted 16th", "8th", "Quarter Triplet", "Dotted 8th", "Quarter", "Half Triplet", "Dotted Quarter", "Half"]
+  efx_tc_delay: ["200 ms", "205 ms", "210 ms", "215 ms", "220 ms", "225 ms", "230 ms", "235 ms", "240 ms", "245 ms", "250 ms", "255 ms", "260 ms", "265 ms", "270 ms", "275 ms", "280 ms", "285 ms", "290 ms", "295 ms", "300 ms", "305 ms", "310 ms", "315 ms", "320 ms", "325 ms", "330 ms", "335 ms", "340 ms", "345 ms", "350 ms", "355 ms", "360 ms", "365 ms", "370 ms", "375 ms", "380 ms", "385 ms", "390 ms", "395 ms", "400 ms", "405 ms", "410 ms", "415 ms", "420 ms", "425 ms", "430 ms", "435 ms", "440 ms", "445 ms", "450 ms", "455 ms", "460 ms", "465 ms", "470 ms", "475 ms", "480 ms", "485 ms", "490 ms", "495 ms", "500 ms", "505 ms", "510 ms", "515 ms", "520 ms", "525 ms", "530 ms", "535 ms", "540 ms", "545 ms", "550 ms", "555 ms", "560 ms", "565 ms", "570 ms", "575 ms", "580 ms", "585 ms", "590 ms", "595 ms", "600 ms", "610 ms", "620 ms", "630 ms", "640 ms", "650 ms", "660 ms", "670 ms", "680 ms", "690 ms", "700 ms", "710 ms", "720 ms", "730 ms", "740 ms", "750 ms", "760 ms", "770 ms", "780 ms", "790 ms", "800 ms", "810 ms", "820 ms", "830 ms", "840 ms", "850 ms", "860 ms", "870 ms", "880 ms", "890 ms", "900 ms", "910 ms", "920 ms", "930 ms", "940 ms", "950 ms", "960 ms", "970 ms", "980 ms", "990 ms", "1000 ms"]
+  efx_eq_freq: ["200 Hz", "250 Hz", "315 Hz", "400 Hz", "500 Hz", "630 Hz", "800 Hz", "1000 Hz", "1250 Hz", "1600 Hz", "2000 Hz", "2500 Hz", "3150 Hz", "4000 Hz", "5000 Hz", "6300 Hz", "8000 Hz"]
+  efx_cutoff: ["200 Hz", "250 Hz", "315 Hz", "400 Hz", "500 Hz", "630 Hz", "800 Hz", "1000 Hz", "1250 Hz", "1600 Hz", "2000 Hz", "2500 Hz", "3150 Hz", "4000 Hz", "5000 Hz", "6300 Hz", "8000 Hz"]
+  efx_balance: ["D100:0E", "D99:1E", "D98:2E", "D97:3E", "D96:4E", "D95:5E", "D94:6E", "D93:7E", "D92:8E", "D91:9E", "D90:10E", "D89:11E", "D88:12E", "D87:13E", "D86:14E", "D85:15E", "D84:16E", "D83:17E", "D82:18E", "D81:19E", "D80:20E", "D79:21E", "D78:22E", "D77:23E", "D76:24E", "D75:25E", "D74:26E", "D73:27E", "D72:28E", "D71:29E", "D70:30E", "D69:31E", "D68:32E", "D67:33E", "D66:34E", "D65:35E", "D64:36E", "D63:37E", "D62:38E", "D61:39E", "D60:40E", "D59:41E", "D58:42E", "D57:43E", "D56:44E", "D55:45E", "D54:46E", "D53:47E", "D52:48E", "D51:49E", "D50:50E", "D49:51E", "D48:52E", "D47:53E", "D46:54E", "D45:55E", "D44:56E", "D43:57E", "D42:58E", "D41:59E", "D40:60E", "D39:61E", "D38:62E", "D37:63E", "D36:64E", "D35:65E", "D34:66E", "D33:67E", "D32:68E", "D31:69E", "D30:70E", "D29:71E", "D28:72E", "D27:73E", "D26:74E", "D25:75E", "D24:76E", "D23:77E", "D22:78E", "D21:79E", "D20:80E", "D19:81E", "D18:82E", "D17:83E", "D16:84E", "D15:85E", "D14:86E", "D13:87E", "D12:88E", "D11:89E", "D10:90E", "D9:91E", "D8:92E", "D7:93E", "D6:94E", "D5:95E", "D4:96E", "D3:97E", "D2:98E", "D1:99E", "D0:100E"]
+  efx_ab_balance: ["A100:0B", "A99:1B", "A98:2B", "A97:3B", "A96:4B", "A95:5B", "A94:6B", "A93:7B", "A92:8B", "A91:9B", "A90:10B", "A89:11B", "A88:12B", "A87:13B", "A86:14B", "A85:15B", "A84:16B", "A83:17B", "A82:18B", "A81:19B", "A80:20B", "A79:21B", "A78:22B", "A77:23B", "A76:24B", "A75:25B", "A74:26B", "A73:27B", "A72:28B", "A71:29B", "A70:30B", "A69:31B", "A68:32B", "A67:33B", "A66:34B", "A65:35B", "A64:36B", "A63:37B", "A62:38B", "A61:39B", "A60:40B", "A59:41B", "A58:42B", "A57:43B", "A56:44B", "A55:45B", "A54:46B", "A53:47B", "A52:48B", "A51:49B", "A50:50B", "A49:51B", "A48:52B", "A47:53B", "A46:54B", "A45:55B", "A44:56B", "A43:57B", "A42:58B", "A41:59B", "A40:60B", "A39:61B", "A38:62B", "A37:63B", "A36:64B", "A35:65B", "A34:66B", "A33:67B", "A32:68B", "A31:69B", "A30:70B", "A29:71B", "A28:72B", "A27:73B", "A26:74B", "A25:75B", "A24:76B", "A23:77B", "A22:78B", "A21:79B", "A20:80B", "A19:81B", "A18:82B", "A17:83B", "A16:84B", "A15:85B", "A14:86B", "A13:87B", "A12:88B", "A11:89B", "A10:90B", "A9:91B", "A8:92B", "A7:93B", "A6:94B", "A5:95B", "A4:96B", "A3:97B", "A2:98B", "A1:99B", "A0:100B"]
+  efx_low_freq: ["200 Hz", "400 Hz"]
+  efx_high_freq: ["4000 Hz", "8000 Hz"]
+  efx_q: ["0.5", "1.0", "2.0", "4.0", "9.0"]
+  efx_amp: ["Small", "Built-In", "2-Stack", "3-Stack"]
+  efx_wah_filter: ["LPF", "BPF"]
+  efx_speed: ["Slow", "Fast"]
+  efx_post_gain: ["x1", "x2", "x4", "x8"]
+  efx_ratio: ["1.5:1", "2:1", "4:1", "100:1"]
+  efx_filter: ["Off", "LPF", "HPF"]
+  efx_fb_mode: ["Normal", "Cross"]
+  efx_phase: ["Normal", "Invert"]
+  efx_reverb: ["Room1", "Room2", "Stage1", "Stage2", "Hall1", "Hall2"]
+  efx_gate_reverb: ["Normal", "Reverse", "Sweep1", "Sweep2"]

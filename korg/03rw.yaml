@@ -1,0 +1,836 @@
+# Korg 03R/W AI2 Synthesis Module
+#
+# Message formats and layouts from the owner's manual (MIDI Implementation, pp. 122-131: function
+# codes, NOTE 1-16, Tables 1-9), checked against a unit running firmware 1.13 on 2026-10-26
+# (captures/03rw/, not committed). Where the unit and the manual disagree, the unit wins:
+#   - a program is 172 bytes, not 164: each oscillator block is 51 bytes (4 unknown bytes after the
+#     block's reserved byte), so OSC2 starts at 91, the reserved byte is 142 and effects start at 143
+#   - parameter change takes a 2-byte parameter number (41 pL pH vL vH), not 1 byte
+#   - combination byte 10 ("reserved 00") reads 04
+# Verified on hardware by parameter change + read-back: OSC1 and OSC2 fields across every block
+# section, the inserted bytes, effect types, I/O, balances and mod routing; a modified program
+# written with a 40 dump in Program mode reads back byte-identical.
+# Checked against the factory programs and combinations (restored on the unit, captured locally;
+# factory data is Korg's and is not committed): every field in range except the values below.
+#   - each oscillator block's 'reserved' byte (40+42, 91+42) holds 0x80/0xFF, and the 4 bytes after it
+#     are real data (99, 0, 99, 0 in almost every program): unknown 1.13 parameters, preserved
+#   - effect mod source: the front panel offers 7 sources (0..6, VDA-EG = 6) and parameter change clamps to 6,
+#     but factory programs store 7..13 (9 in 86 effect slots); A00 Ephemerals stores 7 and shows VDA-EG.
+#     Edit-buffer and bank formats are identical, so these are real stored values: keep them, display
+#     values >= 6 as VDA-EG until 8..13 are checked on the panel
+#   - combination timbre pan uses 0x15 (manual 0..15)
+# Effect type names are the manual's effect list (p. 71); display functions (ms_bank, pan_ab,
+# program_ref, egtime_sw, fx_pan, fx_io, key_name, multisound) follow Tables 1-3 and notes *3, *5, *6, *9-1 and
+# *9-2 (multisound: the name list on p. 140), implemented in core/include/patchscribe/display.h. Each effect's 8 parameter bytes (*9-3)
+# change meaning with its type: unions.effect, one variant per group of types, with fx_speed (*9-3-2)
+# and fx_waveform (*9-3-4) for their tables.
+
+schema: patchscribe/device/v0
+id: korg.03rw
+manufacturer: Korg
+model: 03R/W
+family: [01/W]                 # the 01/W shares the AI2 engine; its SysEx differs (model ID 2B), not verified
+status: experimental
+authors: [ "Jeff Boone" ]
+docs: [ "03R/W Owner's Manual, MIDI Implementation (pp. 122-131)" ]
+editor: cards                  # every patch type as cards (definitions/SCHEMA.md); the program's are below
+
+midi:
+  device_id:
+    name: Global Channel
+    default: 0
+    range: [0, 15]
+    display: "value + 1"
+  # The universal device inquiry; the reply carries the global channel and the firmware (2026-10-26:
+  # F0 7E 00 06 02 42 30 00 00 00 13 00 01 00 F7). Answered even while Exclusive is filtered.
+  identify: { request: device_inquiry, reply: identity_reply }
+  timing:
+    bytes_per_second: 3125
+    gap_after_message_ms: 10
+    gap_after_bulk_ms: 200
+  notes: >
+    Global mode must have the MIDI filter "Exclusive" enabled or every Korg message is ignored
+    (the device inquiry is still answered). Replies: 23 = done, 24 = not possible now (wrong mode,
+    protected), 26 = bad format (wrong length, or a parameter that is inactive, e.g. OSC2 in Single mode).
+
+messages:
+  device_inquiry:      "F0 7E 7F 06 01 F7"
+  identity_reply:      "F0 7E {dev} 06 02 42 30 00 {data} F7"   # Korg, family 30 (03R/W); member, ROM and soft versions follow
+  mode_request:        "F0 42 3{dev} 30 12 F7"            # reply: mode_data
+  mode_data:           "F0 42 3{dev} 30 42 {mode} 00 {data} F7"   # 000r 0mmm (r: remote controlled), then card variation and status (NOTE 11, 15, 16)
+  mode_change:         "F0 42 3{dev} 30 4E {mode} 00 F7"  # 0 Combi, 1 Edit Combi, 2 Program, 3 Edit Prog, 4 Multi, 5 Global
+  program_request:     "F0 42 3{dev} 30 10 F7"            # Program / Edit Prog mode only
+  program_dump:        "F0 42 3{dev} 30 40 {data:korg_pack7} F7"   # send in Program mode: in Program Edit mode it hung the unit (needed a power cycle)
+  combination_request: "F0 42 3{dev} 30 19 F7"            # Combi / Edit Combi mode only
+  combination_dump:    "F0 42 3{dev} 30 49 {data:korg_pack7} F7"
+  all_programs_request:     "F0 42 3{dev} 30 1C {bank} F7"   # bank 0 = A, 2 = C, 3 = D (cards)
+  all_programs_dump:        "F0 42 3{dev} 30 4C {bank} {data:korg_pack7} F7"
+  all_combinations_request: "F0 42 3{dev} 30 1D {bank} F7"
+  all_combinations_dump:    "F0 42 3{dev} 30 4D {bank} {data:korg_pack7} F7"
+  global_request:      "F0 42 3{dev} 30 0E 00 F7"
+  global_dump:         "F0 42 3{dev} 30 51 00 {data:korg_pack7} F7"
+  # Drums (both drum kits) and the multi setup: received in every mode, and they write the unit's
+  # memory (pp. 123-125, NOTE 7, 9). Requested from the unit 2026-11-06: 960 and 34 bytes packed.
+  drums_request:       "F0 42 3{dev} 30 0D 00 F7"
+  drums_dump:          "F0 42 3{dev} 30 52 00 {data:korg_pack7} F7"
+  multi_request:       "F0 42 3{dev} 30 06 00 F7"
+  multi_dump:          "F0 42 3{dev} 30 55 00 {data:korg_pack7} F7"
+  # Multi mode's 16 tracks (pp. 84-92, and p. 123's receive table): set by each track's channel
+  # messages, not SysEx, and only in Multi mode; track n is MIDI channel n, the {param} nibble. The
+  # unit sends none of them back, and its program change filter (6A-6D) can't be set by MIDI: a
+  # track it's off for (track 10 after GM On) ignores program changes, and so does every track when
+  # Global 2B is DIS (NUM ignores the bank, so bank G can't be picked).
+  gm_on:               "F0 7E 7F 09 01 F7"   # GM System On (*7): every track back to its GM defaults; the effects stay
+  # Bank select, then program change (*1, Multi mode): MSB 38H picks bank G 01-128, 3EH G129, 3AH
+  # turns the track off, and any other MSB with LSB 00 is bank A.
+  track_program:
+    template: "B{param} 00 {msb} B{param} 20 00 C{param} {pc}"
+    fields:
+      msb: "if(on == 0, 58, if(program < 100, 0, if(program < 228, 56, 62)))"
+      pc: "if(program < 100, program, if(program < 228, program - 100, 0))"
+  track_level:         "B{param} 07 {value}"   # volume, 0-127 (1A-1D)
+  # Panpot (2A-2D) by MIDI pan, which reaches only A, 9:1..1:9 and B (the table on p. 88: A is 0-7,
+  # 9:1 8-20 ... B 123-127; these are the middle of each). C, D, C+D, All and Prg can't be sent.
+  track_pan:
+    template: "B{param} 0A {cc}"
+    fields: { cc: "floor(value * 12.7 + 0.5)" }
+    when: "value <= 10"
+  # RPNs (*5): 0 pitch bend sensitivity (5A-5D; MIDI sets only 0..+12), 1 fine tune (Detune, 4A-4D),
+  # 2 coarse tune (Transpose, 3A-3D), each closed with the null RPN. The fine tune's scale isn't
+  # given: taken as GM's (8192 +- 8192 for +-100 cents), to check on the unit.
+  track_bend:
+    template: "B{param} 65 00 B{param} 64 00 B{param} 06 {value} B{param} 26 00 B{param} 65 7F B{param} 64 7F"
+  track_detune:
+    template: "B{param} 65 00 B{param} 64 01 B{param} 06 {msb} B{param} 26 {lsb} B{param} 65 7F B{param} 64 7F"
+    fields:
+      msb: "floor(floor(8192.5 + value * 81.92) / 128)"
+      lsb: "floor(8192.5 + value * 81.92) - 128 * floor(floor(8192.5 + value * 81.92) / 128)"
+  track_transpose:
+    template: "B{param} 65 00 B{param} 64 02 B{param} 06 {msb} B{param} 26 00 B{param} 65 7F B{param} 64 7F"
+    fields: { msb: "value + 64" }
+  # 53 00 <index> <parameter> <value>, Global mode only (p. 126, Tables 8-1 and 8-2): the index
+  # (0-59 kit 1, 60-119 kit 2) is the low 7 bits of the definition's parameter number, Table 8-2's
+  # number the bits above it.
+  drum_param_change:
+    template: "F0 42 3{dev} 30 53 00 {param_lo} {param_hi} {value_lo} {value_hi} F7"
+    param_split: { lo_bits: 7 }
+    value: { bits: 14, signed: true }
+  all_data_request:    "F0 42 3{dev} 30 0F 00 F7"         # global 21 + drums 840 + combis 12800 + programs 17200 + multi 29
+  all_data_dump:       "F0 42 3{dev} 30 50 00 {data:korg_pack7} F7"   # 50H: the parts of `combined.all_data`, packed as one stream
+  param_change:
+    template: "F0 42 3{dev} 30 41 {param_lo} {param_hi} {value_lo} {value_hi} F7"
+    param_split: { lo_bits: 7 }
+    value: { bits: 14, signed: true }
+  # Replies to a dump or parameter change (pp. 122, 126): done, refused (wrong mode, protected), bad format.
+  data_load_completed: "F0 42 3{dev} 30 23 F7"
+  data_load_error:     "F0 42 3{dev} 30 24 F7"
+  format_error:        "F0 42 3{dev} 30 26 F7"     # also an inactive parameter (OSC2 in Single mode, an effect that's off)
+  # Program / combination WRITE requests (11, 1A; p. 128, NOTE 1) store the edit buffer into
+  # memory, received in Program / Program Edit and Combination / Combination Edit mode (p. 123).
+  # Sent only by Store on 03R/W..., never for recall. The unit answers write_completed or write_error.
+  program_write:       "F0 42 3{dev} 30 11 {bank} {slot} F7"
+  combination_write:   "F0 42 3{dev} 30 1A {bank} {slot} F7"
+  write_completed:     "F0 42 3{dev} 30 21 F7"
+  write_error:         "F0 42 3{dev} 30 22 F7"           # memory protect on, among others
+
+# The internal drum sounds, 000-113 (owner's manual, Drum Sound list, p. 137).
+enums:
+  drum_sound: [
+    "Fat Kick", "Rock Kick", "Ambi. Kick", "Crisp Kick", "Punch Kick", "Real Kick", "Dance Kick", "Gated Kick", "ProcesKick", "Metal Kick",
+    "Syn Kick 1", "Syn Kick 2", "Snare 1", "Snare 2", "PicloSnare", "Soft Snare", "TightSnare", "Ambi. Snare", "Rev Snare", "RollSnare1",
+    "RollSnare2", "Rock Snare", "GatedSnare", "HouseSnare", "Syn Snare1", "Syn Snare2", "Fist", "Side Stick", "Syn Rim", "CrshCymbal",
+    "Tite HH", "Close HH", "Open HH", "Pedal HH", "CloseSynHH", "Open SynHH", "Ride Edge", "Ride Cup", "Tom", "ProcessTom",
+    "Syn Tom 1", "Syn Tom 2", "Agogo", "Lo Bongo", "Hi Bongo", "Slap Bongo", "Claves", "Syn Claves", "Open Conga", "Slap Conga",
+    "Palm Conga", "Mute Conga", "Maracas", "L-Shaker", "S-Shaker", "Cabasa", "MuteTriang", "OpenTriang", "Tambourine", "Cowbell",
+    "R-Timbal", "Hi Timbal", "Lo Timbal", "WoodBlockH", "WoodBlockM", "WoodBlockL", "Hand Claps", "Zap 1", "Zap 2", "Stick Hit",
+    "Scratch Hi", "Scratch Lo", "ScratchDbl", "Castanet", "FingerSnap", "Industry", "Rev Thing", "Kalimba", "Marimba 1", "Marimba 2",
+    "Marimba 3", "Log Drum 1", "Log Drum 2", "Snap", "BrightBell", "MetalBell1", "MetalBell2", "Gamelan 1", "Gamelan 2", "Pole",
+    "TubulBel 1", "TubulBel 2", "Gong", "Gt Scratch", "Spectrum a", "Spectrum b", "Carton Box", "Stadium", "Pop", "Belltree",
+    "Tri Roll", "Slurp", "Flutter", "Timpani", "Taiko", "Music Box1", "Music Box2", "Tron Up", "Clicker 1", "Clicker 2",
+    "Clicker 3", "Crickets", "Crash 2", "Orch Hit" ]
+  # The ROM programs G01-G129 (owner's manual, GM Program List, p. 138); a combination timbre picks
+  # them after A00-A99.
+  gm_programs: [
+    "Piano", "BritePiano", "HammerPno", "HonkeyTonk", "New Tines", "Digi Piano", "Harpsicord", "Clav", "Celeste", "Glocken",
+    "Music Box", "Vibes", "Marimba", "Xylophone", "Tubular", "Santur", "Full Organ", "Perc Organ", "BX-3 Organ", "ChurchPipe",
+    "Positive", "Musette", "Harmonica", "Tango", "ClassicGtr", "A.Guitar", "JazzGuitar", "Clean Gtr", "MuteGuitar", "Over Drive",
+    "Wah Guitar", "RockMonics", "Jazz Bass", "Deep Bass", "Pick Bass", "Fretless", "SlapBass 1", "SlapBass 2", "SynthBass1", "SynthBass2",
+    "Violin", "Viola", "Cello", "ContraBass", "TremeloStr", "Pizzicato", "Harp", "Timpani", "Marcato", "SlowString",
+    "Analog Pad", "String Pad", "Choir", "Do Voice", "Voices", "Orch Hit", "Trumpet", "Trombone 1", "Tuba", "Muted Trpt",
+    "FrenchHorn", "Brass 1", "SynBrass 1", "SynBrass 2", "SopranoSax", "Alto Sax", "Tenor Sax", "Bari Sax", "Sweet Oboe", "EnglishHrn",
+    "BasoonOboe", "Clarinet", "Piccolo", "Flute", "Recorder", "Pan Flute", "Bottle", "Shakuhachi", "Whistle", "Ocarina",
+    "SquareWave", "Saw Wave", "SynCaliope", "Syn Chiff", "Charang", "Air Chorus", "Rezzo 4ths", "Bass&Lead", "Fantasia", "Warm Pad",
+    "Poly Pad", "Ghost Pad", "BowedGlass", "Metal Pad", "Halo Pad", "Sweep", "Ice Rain", "SoundTrack", "Crystal", "Atmosfear",
+    "Brightness", "Goblin", "Echo Drop", "Star Theme", "Sitar", "Banjoe", "Shamisen", "Koto", "Kalimba", "Scotland",
+    "Fiddle", "Shannai", "Metal Bell", "Agogo", "SteelDrums", "Woodblock", "Taiko", "A.Tom", "Synth Tom", "Rev Cymbal",
+    "Fret Noise", "Flute Taps", "Seashore", "Birds", "Telephone", "Helicopter", "Stadium!!!", "GunShot", "GM DrumKit" ]
+
+patches:
+  program:
+    label: Program
+    size: 172                  # firmware 1.13; the manual documents 164
+    name: { offset: 0, length: 10, charset: ascii }
+    send: program_dump         # edit buffer; Program mode only (Program Edit mode hangs the unit)
+    request: program_request
+    param_message: param_change  # needs Program Edit mode
+    plays_on: [ device_id ]    # Program mode plays on the global channel
+    # Mode numbers (NOTE 11): 0 Combination, 1 Edit Combination, 2 Program, 3 Edit Program, 4 Multi, 5 Global.
+    # Verified 2026-10-26: the dump in Program mode (in Program Edit mode it hung the unit), the
+    # request in Program mode, parameter changes in Program Edit mode (24 = refused otherwise).
+    modes: { send: 2, request: 2, param: 3 }
+    parameters:
+      # Oscillator
+      - { id: "osc_mode", name: "Oscillator Mode", label: "Mode", offset: 10, range: [0, 2], param: 0, enum: ["Single", "Double", "Drums"], group: "Oscillator" }
+      - { id: "assign", name: "Assign", label: "Assign", offset: 11, bits: { shift: 0, width: 1 }, range: [0, 1], param: 1, enum: ["Poly", "Mono"], group: "Oscillator" }
+      - { id: "hold", name: "Hold", label: "Hold", offset: 11, bits: { shift: 1, width: 1 }, range: [0, 1], param: 2, enum: ["Off", "On"], group: "Oscillator" }
+      - { id: "osc1.multisound", name: "OSC1 Multisound", label: "Multisound", widget: menu, display: "multisound(value, osc_mode, osc1.bank)", offset: 12, range: [0, 254], param: 24, group: "Oscillator" }   # param 24 sets bytes 12-13
+      - { id: "osc1.bank", name: "OSC1 Multisound Bank", label: "Bank", offset: 13, range: [0, 31], automatable: false, display: "ms_bank(value)", group: "Oscillator" }
+      - { id: "osc1.octave", name: "OSC1 Octave", label: "Octave", widget: segmented, offset: 14, range: [-2, 1], signed: true, param: 26, enum: ["32'", "16'", "8'", "4'"], group: "Oscillator" }
+      - { id: "osc2.multisound", name: "OSC2 Multisound", label: "Multisound", widget: menu, display: "multisound(value, osc_mode, osc2.bank)", offset: 15, range: [0, 254], param: 89, group: "Oscillator" }
+      - { id: "osc2.bank", name: "OSC2 Multisound Bank", label: "Bank", offset: 16, range: [0, 31], automatable: false, display: "ms_bank(value)", group: "Oscillator" }
+      - { id: "osc2.octave", name: "OSC2 Octave", label: "Octave", widget: segmented, offset: 17, range: [-2, 1], signed: true, param: 91, enum: ["32'", "16'", "8'", "4'"], group: "Oscillator" }
+      - { id: "interval", name: "Interval", label: "Interval", offset: 18, range: [-12, 12], signed: true, param: 86, group: "Oscillator" }
+      - { id: "detune", name: "Detune", label: "Detune", offset: 19, range: [-50, 50], signed: true, param: 87, group: "Oscillator" }
+      - { id: "delay_start", name: "Delay Start", label: "Delay Start", offset: 20, range: [0, 99], param: 88, group: "Oscillator" }
+      # Pitch EG
+      - { id: "pitch_eg.start_level", name: "Start Level", label: "Start Lvl", offset: 21, range: [-99, 99], signed: true, param: 3, group: "Pitch EG" }
+      - { id: "pitch_eg.attack_time", name: "Attack Time", label: "Attack", offset: 22, range: [0, 99], param: 4, group: "Pitch EG" }
+      - { id: "pitch_eg.attack_level", name: "Attack Level", label: "Attack Lvl", offset: 23, range: [-99, 99], signed: true, param: 5, group: "Pitch EG" }
+      - { id: "pitch_eg.decay_time", name: "Decay Time", label: "Decay", offset: 24, range: [0, 99], param: 6, group: "Pitch EG" }
+      - { id: "pitch_eg.release_time", name: "Release Time", label: "Release", offset: 25, range: [0, 99], param: 7, group: "Pitch EG" }
+      - { id: "pitch_eg.release_level", name: "Release Level", label: "Release Lvl", offset: 26, range: [-99, 99], signed: true, param: 8, group: "Pitch EG" }
+      - { id: "pitch_eg.time_vel", name: "Time Velocity Sense", label: "Velocity → Time", offset: 27, range: [-99, 99], signed: true, param: 10, group: "Pitch EG" }
+      - { id: "pitch_eg.level_vel", name: "Level Velocity Sense", label: "Velocity → Level", offset: 28, range: [-99, 99], signed: true, param: 9, group: "Pitch EG" }
+      # Cutoff MG
+      - { id: "cutoff_mg.wave", name: "Wave Form", label: "Wave", offset: 29, bits: { shift: 0, width: 3 }, range: [0, 4], param: 11, enum: ["Triangle", "Up Saw", "Down Saw", "Square", "Random"], group: "Cutoff MG" }
+      - { id: "cutoff_mg.osc1", name: "OSC1 MG Enable", label: "OSC1", offset: 29, bits: { shift: 5, width: 1 }, range: [0, 1], param: 15, enum: ["Off", "On"], group: "Cutoff MG" }
+      - { id: "cutoff_mg.osc2", name: "OSC2 MG Enable", label: "OSC2", offset: 29, bits: { shift: 6, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Cutoff MG" }   # param 15 sets bits 5-6
+      - { id: "cutoff_mg.key_sync", name: "Key Sync", label: "Key Sync", offset: 29, bits: { shift: 7, width: 1 }, range: [0, 1], param: 16, enum: ["Off", "On"], group: "Cutoff MG" }
+      - { id: "cutoff_mg.frequency", name: "Frequency", label: "Speed", offset: 30, range: [0, 99], param: 12, group: "Cutoff MG" }
+      - { id: "cutoff_mg.delay", name: "Delay", label: "Delay", offset: 31, range: [0, 99], param: 14, group: "Cutoff MG" }
+      - { id: "cutoff_mg.intensity", name: "Intensity", label: "Depth", offset: 32, range: [0, 99], param: 13, group: "Cutoff MG" }
+      # After Touch
+      - { id: "at.pitch_bend", name: "Pitch Bend Range", label: "Pitch Bend", offset: 33, range: [-12, 12], signed: true, param: 17, group: "After Touch" }
+      - { id: "at.vdf_cutoff", name: "VDF Cutoff", label: "Cutoff", offset: 34, range: [-99, 99], signed: true, param: 18, group: "After Touch" }
+      - { id: "at.vdf_mg", name: "VDF MG Int", label: "Filter LFO", offset: 35, range: [0, 99], param: 19, group: "After Touch" }
+      - { id: "at.vda_amp", name: "VDA Amplitude", label: "Level", offset: 36, range: [-99, 99], signed: true, param: 20, group: "After Touch" }
+      # Joystick
+      - { id: "js.pitch_bend", name: "Pitch Bend Range", label: "Pitch Bend", offset: 37, range: [-12, 12], signed: true, param: 22, group: "Joystick" }
+      - { id: "js.vdf_sweep", name: "VDF Sweep Int", label: "Cutoff Sweep", offset: 38, range: [-99, 99], signed: true, param: 23, group: "Joystick" }
+      - { id: "js.vdf_mg", name: "VDF MG Int", label: "Filter LFO", offset: 39, range: [0, 99], param: 21, group: "Joystick" }
+      - repeat: { as: osc, from: 1, count: 2, stride: 51, base: 40 }
+        section: "OSC{osc}"
+        table: [vda.level, vdf.cutoff, pan]
+        param_stride: 65          # OSC2 parameter numbers = OSC1 + 65 (89..150 for 24..85)
+        # block offsets 42 ("reserved", holds 0x80/0xFF) and 43..46 (unknown 1.13 data, usually 99 0 99 0) are preserved
+        parameters:
+          - { id: "pitch_eg_int", name: "Pitch EG Int", label: "Pitch Env Depth", offset: 0, range: [-99, 99], signed: true, param: 27, group: "Pitch" }
+          - { id: "pitch_mg.wave", name: "Pitch MG Wave Form", label: "Wave", offset: 1, bits: { shift: 0, width: 3 }, range: [0, 4], param: 76, enum: ["Triangle", "Up Saw", "Down Saw", "Square", "Random"], group: "Pitch" }
+          - { id: "pitch_mg.key_sync", name: "Pitch MG Key Sync", label: "Key Sync", offset: 1, bits: { shift: 7, width: 1 }, range: [0, 1], param: 81, enum: ["Off", "On"], group: "Pitch" }
+          - { id: "pitch_mg.frequency", name: "Pitch MG Frequency", label: "Speed", offset: 2, range: [0, 99], param: 77, group: "Pitch" }
+          - { id: "pitch_mg.delay", name: "Pitch MG Delay", label: "Delay", offset: 3, range: [0, 99], param: 79, group: "Pitch" }
+          - { id: "pitch_mg.fade_in", name: "Pitch MG Fade In", label: "Fade In", offset: 4, range: [0, 99], param: 80, group: "Pitch" }
+          - { id: "pitch_mg.intensity", name: "Pitch MG Intensity", label: "Depth", offset: 5, range: [0, 99], param: 78, group: "Pitch" }
+          - { id: "pitch_mg.freq_kbd", name: "Freq Mod by Kbd Track", label: "Speed by Key", offset: 6, range: [-99, 99], signed: true, param: 82, group: "Pitch" }
+          - { id: "pitch_mg.int_at", name: "Intensity Mod by AT", label: "Depth by AT", offset: 7, range: [0, 99], param: 84, group: "Pitch" }
+          - { id: "pitch_mg.int_js", name: "Intensity Mod by JS", label: "Depth by JS", offset: 8, range: [0, 99], param: 85, group: "Pitch" }
+          - { id: "pitch_mg.freq_atjs", name: "Freq Mod by AT+JS", label: "Speed by AT+JS", offset: 9, range: [0, 9], param: 83, group: "Pitch" }
+          - { id: "vdf.cutoff", name: "Cutoff", label: "Cutoff", offset: 10, range: [0, 99], param: 29, group: "VDF" }
+          - { id: "vdf.kbd_key", name: "Kbd Track Key", label: "Track Key", offset: 11, range: [0, 127], param: 47, display: "note(value)", group: "VDF" }
+          - { id: "vdf.cutoff_kbd", name: "Cutoff Kbd Track", label: "Key Tracking", offset: 12, range: [-99, 99], signed: true, param: 49, group: "VDF" }
+          - { id: "vdf.eg_int", name: "EG Intensity", label: "Envelope Depth", offset: 13, range: [0, 99], param: 30, group: "VDF" }
+          - { id: "vdf.eg_time_kbd", name: "EG Time Kbd Track", label: "Time by Key", offset: 14, range: [0, 99], param: 50, group: "VDF" }
+          - { id: "vdf.eg_time_vel", name: "EG Time Vel Sense", label: "Time by Velocity", offset: 15, range: [0, 99], param: 42, group: "VDF" }
+          - { id: "vdf.eg_int_vel", name: "EG Int Vel Sense", label: "Velocity → Depth", offset: 16, range: [-99, 99], signed: true, param: 41, group: "VDF" }
+          - { id: "vdf_eg.attack_time", name: "Attack Time", label: "Attack", offset: 17, range: [0, 99], param: 33, group: "VDF EG" }
+          - { id: "vdf_eg.attack_level", name: "Attack Level", label: "Attack Lvl", offset: 18, range: [-99, 99], signed: true, param: 34, group: "VDF EG" }
+          - { id: "vdf_eg.decay_time", name: "Decay Time", label: "Decay", offset: 19, range: [0, 99], param: 35, group: "VDF EG" }
+          - { id: "vdf_eg.break_point", name: "Break Point", label: "Break Pt", offset: 20, range: [-99, 99], signed: true, param: 36, group: "VDF EG" }
+          - { id: "vdf_eg.slope_time", name: "Slope Time", label: "Slope", offset: 21, range: [0, 99], param: 37, group: "VDF EG" }
+          - { id: "vdf_eg.sustain_level", name: "Sustain Level", label: "Sustain", offset: 22, range: [-99, 99], signed: true, param: 38, group: "VDF EG" }
+          - { id: "vdf_eg.release_time", name: "Release Time", label: "Release", offset: 23, range: [0, 99], param: 39, group: "VDF EG" }
+          - { id: "vdf_eg.release_level", name: "Release Level", label: "Release Lvl", offset: 24, range: [-99, 99], signed: true, param: 40, group: "VDF EG" }
+          - { id: "vda.level", name: "Oscillator Level", label: "Level", offset: 25, range: [0, 99], param: 25, group: "VDA" }
+          - { id: "vda.kbd_key", name: "Kbd Track Key", label: "Track Key", offset: 26, range: [0, 127], param: 68, display: "note(value)", group: "VDA" }
+          - { id: "vda.kbd_int", name: "Amp Kbd Track Int", label: "Key Tracking", offset: 27, range: [-99, 99], signed: true, param: 70, group: "VDA" }
+          - { id: "vda.vel_sense", name: "Amp Velocity Sense", label: "Velocity → Level", offset: 28, range: [-99, 99], signed: true, param: 62, group: "VDA" }
+          - { id: "vda.eg_time_kbd", name: "EG Time Kbd Track", label: "Time by Key", offset: 29, range: [0, 99], param: 71, group: "VDA" }
+          - { id: "vda.eg_time_vel", name: "EG Time Vel Sense", label: "Time by Velocity", offset: 30, range: [0, 99], param: 63, group: "VDA" }
+          - { id: "vda_eg.attack_time", name: "Attack Time", label: "Attack", offset: 31, range: [0, 99], param: 55, group: "VDA EG" }
+          - { id: "vda_eg.attack_level", name: "Attack Level", label: "Attack Lvl", offset: 32, range: [0, 99], param: 56, group: "VDA EG" }
+          - { id: "vda_eg.decay_time", name: "Decay Time", label: "Decay", offset: 33, range: [0, 99], param: 57, group: "VDA EG" }
+          - { id: "vda_eg.break_point", name: "Break Point", label: "Break Pt", offset: 34, range: [0, 99], param: 58, group: "VDA EG" }
+          - { id: "vda_eg.slope_time", name: "Slope Time", label: "Slope", offset: 35, range: [0, 99], param: 59, group: "VDA EG" }
+          - { id: "vda_eg.sustain_level", name: "Sustain Level", label: "Sustain", offset: 36, range: [0, 99], param: 60, group: "VDA EG" }
+          - { id: "vda_eg.release_time", name: "Release Time", label: "Release", offset: 37, range: [0, 99], param: 61, group: "VDA EG" }
+          - { id: "vdf_eg.time_kbd_sw", name: "F.EG Time Kbd Track Sw & Polarity", label: "Key Track Stages", offset: 38, range: [0, 255], automatable: false, display: "egtime_sw(value)", group: "VDF EG" }
+          - { id: "vdf_eg.time_vel_sw", name: "F.EG Time Vel Sw & Polarity", label: "Velocity Stages", offset: 39, range: [0, 255], automatable: false, display: "egtime_sw(value)", group: "VDF EG" }
+          - { id: "vda_eg.time_kbd_sw", name: "A.EG Time Kbd Track Sw & Polarity", label: "Key Track Stages", offset: 40, range: [0, 255], automatable: false, display: "egtime_sw(value)", group: "VDA EG" }
+          - { id: "vda_eg.time_vel_sw", name: "A.EG Time Vel Sw & Polarity", label: "Velocity Stages", offset: 41, range: [0, 255], automatable: false, display: "egtime_sw(value)", group: "VDA EG" }
+          - { id: "emphasis.intensity", name: "Emphasis Intensity", label: "Emphasis", offset: 47, range: [0, 99], param: 31, group: "Emphasis" }
+          - { id: "emphasis.vel_sense", name: "Emphasis Velocity Sense", label: "Velocity → Emphasis", offset: 48, range: [-99, 99], signed: true, param: 32, group: "Emphasis" }
+          - { id: "vdf.kbd_mode", name: "VDF Kbd Track Mode", label: "Track Mode", offset: 49, bits: { shift: 0, width: 2 }, range: [0, 3], param: 48, enum: ["Off", "Low", "High", "All"], group: "VDF" }
+          - { id: "vda.kbd_mode", name: "VDA Kbd Track Mode", label: "Track Mode", offset: 49, bits: { shift: 4, width: 2 }, range: [0, 3], param: 69, enum: ["Off", "Low", "High", "All"], group: "VDA" }
+          - { id: "pan", name: "Pan", label: "Pan", offset: 50, range: [0, 14], param: 28, display: "pan_ab(value)", group: "Output" }
+      # Effects: 29 bytes at 143 (*9). Each effect's 8 parameter bytes follow its type (unions.effect).
+      - section: Effects
+        parameters:
+          - { id: "fx1.type", label: "Type", widget: menu, name: "Effect 1 Type", offset: 143, range: [0, 47], param: 151, enum: ["Off", "Hall", "Ensemble Hall", "Concert Hall", "Room", "Large Room", "Live Stage", "Wet Plate", "Dry Plate", "Spring Reverb", "Early Reflection 1", "Early Reflection 2", "Early Reflection 3", "Stereo Delay", "Cross Delay", "Dual Mono Delay", "Multi Tap Delay 1", "Multi Tap Delay 2", "Multi Tap Delay 3", "Stereo Chorus 1", "Stereo Chorus 2", "Quadrature Chorus", "Cross Over Chorus", "Harmonic Chorus", "Symphonic Ensemble", "Flanger 1", "Flanger 2", "Cross Over Flanger", "Exciter", "Enhancer", "Distortion", "Over Drive", "Stereo Phaser 1", "Stereo Phaser 2", "Rotary Speaker", "Auto Pan", "Tremolo", "Parametric EQ", "Chorus-Delay", "Flanger-Delay", "Delay/Hall", "Delay/Room", "Delay/Chorus", "Delay/Flanger", "Delay/Distortion", "Delay/Over Drive", "Delay/Phaser", "Delay/Rotary Speaker"], group: "Effect 1" }
+          - { id: "fx1.on_l", name: "Effect 1 L-Ch", label: "L-Ch", widget: switch, offset: 151, bits: { shift: 0, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Effect 1" }   # *9-2 bits 0-3; sent by the dump (the on/off parameter changes set the effect, not a channel)
+          - { id: "fx1.on_r", name: "Effect 1 R-Ch", label: "R-Ch", widget: switch, offset: 151, bits: { shift: 1, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Effect 1" }
+          - { id: "fx2.type", label: "Type", widget: menu, name: "Effect 2 Type", offset: 144, range: [0, 47], param: 152, enum: ["Off", "Hall", "Ensemble Hall", "Concert Hall", "Room", "Large Room", "Live Stage", "Wet Plate", "Dry Plate", "Spring Reverb", "Early Reflection 1", "Early Reflection 2", "Early Reflection 3", "Stereo Delay", "Cross Delay", "Dual Mono Delay", "Multi Tap Delay 1", "Multi Tap Delay 2", "Multi Tap Delay 3", "Stereo Chorus 1", "Stereo Chorus 2", "Quadrature Chorus", "Cross Over Chorus", "Harmonic Chorus", "Symphonic Ensemble", "Flanger 1", "Flanger 2", "Cross Over Flanger", "Exciter", "Enhancer", "Distortion", "Over Drive", "Stereo Phaser 1", "Stereo Phaser 2", "Rotary Speaker", "Auto Pan", "Tremolo", "Parametric EQ", "Chorus-Delay", "Flanger-Delay", "Delay/Hall", "Delay/Room", "Delay/Chorus", "Delay/Flanger", "Delay/Distortion", "Delay/Over Drive", "Delay/Phaser", "Delay/Rotary Speaker"], group: "Effect 2" }
+          - { id: "fx2.on_l", name: "Effect 2 L-Ch", label: "L-Ch", widget: switch, offset: 151, bits: { shift: 2, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Effect 2" }
+          - { id: "fx2.on_r", name: "Effect 2 R-Ch", label: "R-Ch", widget: switch, offset: 151, bits: { shift: 3, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Effect 2" }
+          - { id: "fx1.balance_l", label: "Balance L", name: "Effect 1 L Balance", offset: 145, range: [0, 100], param: 167, group: "Effect 1" }   # param 167 sets L and R
+          - { id: "fx1.balance_r", label: "Balance R", name: "Effect 1 R Balance", offset: 146, range: [0, 100], automatable: false, group: "Effect 1" }
+          - { id: "fx2.balance_l", label: "Balance L", name: "Effect 2 L Balance", offset: 147, range: [0, 100], param: 178, group: "Effect 2" }
+          - { id: "fx2.balance_r", label: "Balance R", name: "Effect 2 R Balance", offset: 148, range: [0, 100], automatable: false, group: "Effect 2" }
+          - { id: "fx.placement", name: "Effect Placement", label: "Placement", widget: menu, offset: 151, bits: { shift: 4, width: 2 }, range: [0, 2], automatable: false, enum: ["Serial", "Parallel 1", "Parallel 2"], group: "Routing" }   # *9-2 bits 4-5; sent by the dump
+          - { id: "fx.out3_pan", label: "Out 3 Pan", name: "Output 3 Pan", offset: 149, range: [0, 101], param: 155, display: "fx_pan(value)", group: "Routing" }
+          - { id: "fx.out4_pan", label: "Out 4 Pan", name: "Output 4 Pan", offset: 150, range: [0, 101], param: 156, display: "fx_pan(value)", group: "Routing" }
+          - { id: "fx1.mod_source", label: "Mod Source", name: "Effect 1 Mod Source", offset: 160, range: [0, 15], param: 158, enum: ["None", "Joystick +Y", "Joystick -Y", "After Touch", "Pedal 1", "Pedal 2", "VDA EG"], group: "Effect 1" }
+          - { id: "fx1.mod_amount", label: "Mod Amount", name: "Effect 1 Mod Amount", offset: 161, range: [-15, 15], signed: true, param: 159, group: "Effect 1" }
+          - { id: "fx2.mod_source", label: "Mod Source", name: "Effect 2 Mod Source", offset: 170, range: [0, 15], param: 169, enum: ["None", "Joystick +Y", "Joystick -Y", "After Touch", "Pedal 1", "Pedal 2", "VDA EG"], group: "Effect 2" }
+          - { id: "fx2.mod_amount", label: "Mod Amount", name: "Effect 2 Mod Amount", offset: 171, range: [-15, 15], signed: true, param: 170, group: "Effect 2" }
+          - { id: "fx1.params", name: "Effect 1", offset: 152, length: 8, raw: true, union: effect, union_on: "fx1.type" }
+          - { id: "fx2.params", name: "Effect 2", offset: 162, length: 8, raw: true, union: effect, union_on: "fx2.type" }
+
+    # The card editor: the voice, each oscillator, then the effects the oscillators go through.
+    # Envelope shapes from the manual (pp. 25-29): the pitch EG starts at its start level and decays
+    # back to the oscillator's pitch (0); the VDF EG starts at the cutoff (0) and releases to its
+    # release level; the VDA EG starts and ends silent.
+    cards_out: OUT
+    cards:
+      - title: Voice
+        summary: "{osc_mode} \u00b7 {assign} \u00b7 detune {detune}"
+        panels:
+          - title: Voice
+            params: [osc_mode, assign, hold, interval, detune, delay_start]
+          - title: Pitch envelope
+            tag: Pitch EG
+            envelope: { shape: segments, rates: [pitch_eg.attack_time, pitch_eg.decay_time, pitch_eg.release_time],
+                        levels: [pitch_eg.start_level, pitch_eg.attack_level, "0", pitch_eg.release_level] }
+            columns: 2
+            params: [pitch_eg.start_level, pitch_eg.attack_level, pitch_eg.attack_time, pitch_eg.decay_time, pitch_eg.release_time, pitch_eg.release_level]
+            parts:
+              - { caption: Response, params: [pitch_eg.level_vel, pitch_eg.time_vel] }
+          - title: Filter LFO
+            tag: Cutoff MG
+            params: [cutoff_mg.wave, cutoff_mg.frequency, cutoff_mg.delay, cutoff_mg.intensity, cutoff_mg.key_sync]
+            parts:
+              - { caption: Applies to, columns: 2, params: [cutoff_mg.osc1, cutoff_mg.osc2] }
+          - title: Controllers
+            parts:
+              - { caption: After touch, params: [at.pitch_bend, at.vdf_cutoff, at.vdf_mg, at.vda_amp] }
+              - { caption: Joystick, params: [js.pitch_bend, js.vdf_sweep, js.vdf_mg] }
+      - title: "Oscillator {osc}"
+        repeat: osc
+        summary: "{osc{osc}.multisound} \u00b7 {osc{osc}.octave} \u00b7 cutoff {vdf.cutoff}"
+        panels:
+          - title: Sound
+            params: ["osc{osc}.multisound", "osc{osc}.bank", "osc{osc}.octave", vda.level, pitch_eg_int, pan]
+          - title: Filter
+            tag: VDF
+            params: [vdf.cutoff, vdf.cutoff_kbd, vdf.kbd_key, vdf.kbd_mode, vdf.eg_int, vdf.eg_int_vel]
+            parts:
+              - { caption: Emphasis, params: [emphasis.intensity, emphasis.vel_sense] }
+          - title: Filter envelope
+            tag: VDF EG
+            envelope: { shape: segments, rates: [vdf_eg.attack_time, vdf_eg.decay_time, vdf_eg.slope_time, vdf_eg.release_time],
+                        levels: ["0", vdf_eg.attack_level, vdf_eg.break_point, vdf_eg.sustain_level, vdf_eg.release_level] }
+            columns: 2
+            params: [vdf_eg.attack_time, vdf_eg.attack_level, vdf_eg.decay_time, vdf_eg.break_point, vdf_eg.slope_time, vdf_eg.sustain_level,
+                     vdf_eg.release_time, vdf_eg.release_level]
+            parts:
+              - { caption: Response, params: [vdf.eg_time_kbd, vdf.eg_time_vel, vdf_eg.time_kbd_sw, vdf_eg.time_vel_sw] }
+          - title: Amp envelope
+            tag: VDA EG
+            envelope: { shape: segments, rates: [vda_eg.attack_time, vda_eg.decay_time, vda_eg.slope_time, vda_eg.release_time],
+                        levels: [vda_eg.attack_level, vda_eg.break_point, vda_eg.sustain_level, "0"] }
+            columns: 2
+            params: [vda_eg.attack_time, vda_eg.attack_level, vda_eg.decay_time, vda_eg.break_point, vda_eg.slope_time, vda_eg.sustain_level,
+                     vda_eg.release_time]
+            parts:
+              - { caption: Response, params: [vda.vel_sense, vda.kbd_int, vda.kbd_key, vda.kbd_mode, vda.eg_time_kbd, vda.eg_time_vel,
+                                              vda_eg.time_kbd_sw, vda_eg.time_vel_sw] }
+          - title: Pitch LFO
+            tag: Pitch MG
+            params: [pitch_mg.wave, pitch_mg.frequency, pitch_mg.delay, pitch_mg.fade_in, pitch_mg.intensity, pitch_mg.key_sync]
+            parts:
+              - { caption: Modulation, params: [pitch_mg.freq_kbd, pitch_mg.int_at, pitch_mg.int_js, pitch_mg.freq_atjs] }
+      - title: Effects
+        arrow: true
+        summary: "{fx1.type} \u2192 {fx2.type}"
+        panels:
+          - title: Effect 1
+            params: [fx1.type, fx1.on_l, fx1.on_r, fx1.balance_l, fx1.balance_r, fx1.mod_source, fx1.mod_amount]
+          - title: Effect 2
+            params: [fx2.type, fx2.on_l, fx2.on_r, fx2.balance_l, fx2.balance_r, fx2.mod_source, fx2.mod_amount]
+          - title: Routing
+            params: [fx.placement, fx.out3_pan, fx.out4_pan]
+    # Knobs that move several parameters together, published to the host before the rest.
+    quick:
+      - { name: Brightness, hint: "Both cutoffs", params: [osc1.vdf.cutoff, osc2.vdf.cutoff] }
+      - { name: Attack, hint: "Amp attacks", params: [osc1.vda_eg.attack_time, osc2.vda_eg.attack_time] }
+      - { name: Release, hint: "Amp releases", params: [osc1.vda_eg.release_time, osc2.vda_eg.release_time] }
+      - { name: Vibrato, hint: "Pitch MG depths", params: [osc1.pitch_mg.intensity, osc2.pitch_mg.intensity] }
+      - { name: Detune, hint: "OSC2 detune", params: [detune] }
+      - { name: FX 1 mix, hint: "Effect 1 bal.", params: [fx1.balance_l] }
+      - { name: FX 2 mix, hint: "Effect 2 bal.", params: [fx2.balance_l] }
+      - { name: Volume, hint: "OSC levels", params: [osc1.vda.level, osc2.vda.level] }
+
+  combination:
+    label: Combination
+    size: 128
+    name: { offset: 0, length: 10, charset: ascii }
+    send: combination_dump
+    request: combination_request
+    param_message: param_change  # needs Combination Edit mode; numbers from Table 7
+    # Each timbre listens on its own MIDI channel (usually the global channel).
+    plays_on: [ "combination:timbre1.midi_channel", "combination:timbre2.midi_channel", "combination:timbre3.midi_channel",
+                "combination:timbre4.midi_channel", "combination:timbre5.midi_channel", "combination:timbre6.midi_channel",
+                "combination:timbre7.midi_channel", "combination:timbre8.midi_channel" ]
+    # From the manual's receive table (p. 123: dump and request in Combination or Edit Combination,
+    # parameter change in Edit Combination), chosen like the program's: not yet tried on the unit.
+    modes: { send: 0, request: 0, param: 1 }
+    # Byte 10 is 'reserved 00' in the manual but reads 04 on this unit (preserved).
+    recall_with: [ program_memory ]   # timbres play programs by number; exact recall needs those programs too
+    parameters:
+      - repeat: { as: timbre, from: 1, count: 8, stride: 11, base: 40 }
+        section: "Timbre {timbre}"
+        table: [program, level, midi_channel, transpose]
+        param_stride: 1           # Table 7: parameter number = base + (timbre - 1)
+        parameters:
+          - { id: "program", name: "Program", widget: menu, offset: 0, range: [0, 228], param: 0, display: "program_ref(value)", names: { area: program_memory, then: gm_programs } }
+          - { id: "level", name: "Output Level", label: "Level", offset: 1, range: [0, 127], param: 8 }
+          - { id: "transpose", name: "Transpose", offset: 2, range: [-24, 24], signed: true, param: 56 }
+          - { id: "detune", name: "Detune", offset: 3, range: [-50, 50], signed: true, param: 64 }
+          # Table 2 gives the whole byte as 00-0F (*5), but 20 factory combination timbres hold 15H:
+          # pan 5:5 with bit 4 set, its meaning undocumented (the drum kit's pan, *10, keeps an
+          # exclusive group in bits 4-7). The pan is the low 4 bits; the rest is kept as it is.
+          - { id: "pan", name: "Pan", offset: 4, bits: { shift: 0, width: 4 }, range: [0, 15], param: 104, display: "pan_ab(value)" }
+          - { id: "key_top", name: "Key Window Top", label: "Key Top", offset: 5, range: [0, 127], param: 24, display: "note(value)" }
+          - { id: "key_bottom", name: "Key Window Bottom", label: "Key Bottom", offset: 6, range: [0, 127], param: 32, display: "note(value)" }
+          - { id: "vel_top", name: "Velocity Window Top", label: "Velocity Top", offset: 7, range: [1, 127], param: 40 }
+          - { id: "vel_bottom", name: "Velocity Window Bottom", label: "Velocity Bottom", offset: 8, range: [1, 127], param: 48 }
+          - { id: "filter.prog_change", name: "Program Change Filter", label: "Program Change", widget: switch, offset: 9, bits: { shift: 0, width: 1 }, range: [0, 1], param: 72, enum: ["Dis", "Ena"] }
+          - { id: "filter.damper", name: "Damper Filter", label: "Damper", widget: switch, offset: 9, bits: { shift: 1, width: 1 }, range: [0, 1], param: 80, enum: ["Dis", "Ena"] }
+          - { id: "filter.after_touch", name: "After Touch Filter", label: "After Touch", widget: switch, offset: 9, bits: { shift: 2, width: 1 }, range: [0, 1], param: 88, enum: ["Dis", "Ena"] }
+          - { id: "filter.ctrl_change", name: "Control Change Filter", label: "Control Change", widget: switch, offset: 9, bits: { shift: 3, width: 1 }, range: [0, 1], param: 96, enum: ["Dis", "Ena"] }
+          - { id: "midi_channel", name: "MIDI Channel", offset: 10, bits: { shift: 0, width: 4 }, range: [0, 15], param: 16, display: "value + 1" }
+          - { id: "timbre_mode", name: "Timbre Mode", label: "Timbre", offset: 10, bits: { shift: 4, width: 1 }, range: [0, 1], automatable: false, enum: ["On", "Off"] }
+      # Effects: the program's 29-byte layout at offset 11, parameter numbers 112..140 (Table 6-1)
+      - section: Effects
+        parameters:
+          - { id: "fx1.type", label: "Type", widget: menu, name: "Effect 1 Type", offset: 11, range: [0, 47], param: 112, enum: ["Off", "Hall", "Ensemble Hall", "Concert Hall", "Room", "Large Room", "Live Stage", "Wet Plate", "Dry Plate", "Spring Reverb", "Early Reflection 1", "Early Reflection 2", "Early Reflection 3", "Stereo Delay", "Cross Delay", "Dual Mono Delay", "Multi Tap Delay 1", "Multi Tap Delay 2", "Multi Tap Delay 3", "Stereo Chorus 1", "Stereo Chorus 2", "Quadrature Chorus", "Cross Over Chorus", "Harmonic Chorus", "Symphonic Ensemble", "Flanger 1", "Flanger 2", "Cross Over Flanger", "Exciter", "Enhancer", "Distortion", "Over Drive", "Stereo Phaser 1", "Stereo Phaser 2", "Rotary Speaker", "Auto Pan", "Tremolo", "Parametric EQ", "Chorus-Delay", "Flanger-Delay", "Delay/Hall", "Delay/Room", "Delay/Chorus", "Delay/Flanger", "Delay/Distortion", "Delay/Over Drive", "Delay/Phaser", "Delay/Rotary Speaker"], group: "Effect 1" }
+          - { id: "fx1.on_l", name: "Effect 1 L-Ch", label: "L-Ch", widget: switch, offset: 19, bits: { shift: 0, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Effect 1" }   # *9-2 bits 0-3; sent by the dump (the on/off parameter changes set the effect, not a channel)
+          - { id: "fx1.on_r", name: "Effect 1 R-Ch", label: "R-Ch", widget: switch, offset: 19, bits: { shift: 1, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Effect 1" }
+          - { id: "fx2.type", label: "Type", widget: menu, name: "Effect 2 Type", offset: 12, range: [0, 47], param: 113, enum: ["Off", "Hall", "Ensemble Hall", "Concert Hall", "Room", "Large Room", "Live Stage", "Wet Plate", "Dry Plate", "Spring Reverb", "Early Reflection 1", "Early Reflection 2", "Early Reflection 3", "Stereo Delay", "Cross Delay", "Dual Mono Delay", "Multi Tap Delay 1", "Multi Tap Delay 2", "Multi Tap Delay 3", "Stereo Chorus 1", "Stereo Chorus 2", "Quadrature Chorus", "Cross Over Chorus", "Harmonic Chorus", "Symphonic Ensemble", "Flanger 1", "Flanger 2", "Cross Over Flanger", "Exciter", "Enhancer", "Distortion", "Over Drive", "Stereo Phaser 1", "Stereo Phaser 2", "Rotary Speaker", "Auto Pan", "Tremolo", "Parametric EQ", "Chorus-Delay", "Flanger-Delay", "Delay/Hall", "Delay/Room", "Delay/Chorus", "Delay/Flanger", "Delay/Distortion", "Delay/Over Drive", "Delay/Phaser", "Delay/Rotary Speaker"], group: "Effect 2" }
+          - { id: "fx2.on_l", name: "Effect 2 L-Ch", label: "L-Ch", widget: switch, offset: 19, bits: { shift: 2, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Effect 2" }
+          - { id: "fx2.on_r", name: "Effect 2 R-Ch", label: "R-Ch", widget: switch, offset: 19, bits: { shift: 3, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Effect 2" }
+          - { id: "fx1.balance_l", label: "Balance L", name: "Effect 1 L Balance", offset: 13, range: [0, 100], param: 128, group: "Effect 1" }   # param 128 sets L and R
+          - { id: "fx1.balance_r", label: "Balance R", name: "Effect 1 R Balance", offset: 14, range: [0, 100], automatable: false, group: "Effect 1" }
+          - { id: "fx2.balance_l", label: "Balance L", name: "Effect 2 L Balance", offset: 15, range: [0, 100], param: 139, group: "Effect 2" }
+          - { id: "fx2.balance_r", label: "Balance R", name: "Effect 2 R Balance", offset: 16, range: [0, 100], automatable: false, group: "Effect 2" }
+          - { id: "fx.placement", name: "Effect Placement", label: "Placement", widget: menu, offset: 19, bits: { shift: 4, width: 2 }, range: [0, 2], automatable: false, enum: ["Serial", "Parallel 1", "Parallel 2"], group: "Routing" }   # *9-2 bits 4-5; sent by the dump
+          - { id: "fx.out3_pan", label: "Out 3 Pan", name: "Output 3 Pan", offset: 17, range: [0, 101], param: 116, display: "fx_pan(value)", group: "Routing" }
+          - { id: "fx.out4_pan", label: "Out 4 Pan", name: "Output 4 Pan", offset: 18, range: [0, 101], param: 117, display: "fx_pan(value)", group: "Routing" }
+          - { id: "fx1.mod_source", label: "Mod Source", name: "Effect 1 Mod Source", offset: 28, range: [0, 15], param: 119, enum: ["None", "Joystick +Y", "Joystick -Y", "After Touch", "Pedal 1", "Pedal 2", "VDA EG"], group: "Effect 1" }
+          - { id: "fx1.mod_amount", label: "Mod Amount", name: "Effect 1 Mod Amount", offset: 29, range: [-15, 15], signed: true, param: 120, group: "Effect 1" }
+          - { id: "fx2.mod_source", label: "Mod Source", name: "Effect 2 Mod Source", offset: 38, range: [0, 15], param: 130, enum: ["None", "Joystick +Y", "Joystick -Y", "After Touch", "Pedal 1", "Pedal 2", "VDA EG"], group: "Effect 2" }
+          - { id: "fx2.mod_amount", label: "Mod Amount", name: "Effect 2 Mod Amount", offset: 39, range: [-15, 15], signed: true, param: 131, group: "Effect 2" }
+          - { id: "fx1.params", name: "Effect 1", offset: 20, length: 8, raw: true, union: effect, union_on: "fx1.type" }
+          - { id: "fx2.params", name: "Effect 2", offset: 30, length: 8, raw: true, union: effect, union_on: "fx2.type" }
+
+    # The card editor: the 8 timbres side by side (owner's manual pp. 75-78, in its page order), then
+    # the effects they go through.
+    cards_out: OUT
+    cards:
+      - title: Timbres
+        grid: timbre
+        summary: "8 timbres \u00b7 1: {timbre1.program}"
+        panels:
+          - { title: Program, params: [timbre_mode, program, level, pan] }
+          - { title: MIDI, params: [midi_channel] }
+          - { title: Key and velocity windows, params: [key_top, key_bottom, vel_top, vel_bottom] }
+          - { title: Pitch, params: [transpose, detune] }
+          - { title: Receive filters, params: [filter.prog_change, filter.damper, filter.after_touch, filter.ctrl_change] }
+      - title: Effects
+        arrow: true
+        summary: "{fx1.type} \u2192 {fx2.type}"
+        panels:
+          - title: Effect 1
+            params: [fx1.type, fx1.on_l, fx1.on_r, fx1.balance_l, fx1.balance_r, fx1.mod_source, fx1.mod_amount]
+          - title: Effect 2
+            params: [fx2.type, fx2.on_l, fx2.on_r, fx2.balance_l, fx2.balance_r, fx2.mod_source, fx2.mod_amount]
+          - title: Routing
+            params: [fx.placement, fx.out3_pan, fx.out4_pan]
+
+  global:
+    label: Global
+    size: 21
+    recall: false
+    send: global_dump          # received in any mode (p. 123)
+    request: global_request
+    parameters:
+      - { id: "master_tune", name: "Master Tune", offset: 0, range: [-50, 50], signed: true, automatable: false }
+      - { id: "key_transpose", name: "Key Transpose", offset: 1, range: [-12, 12], signed: true, automatable: false }
+      - { id: "scale_type", name: "Scale Type", offset: 5, range: [0, 4], automatable: false, enum: ["Equal Temp", "Equal Temp 2", "Pure Major", "Pure Minor", "User Program"] }
+      - { id: "pure_key", name: "Pure Type Key", offset: 6, range: [0, 11], automatable: false, display: "key_name(value)" }
+      - { id: "velocity_curve", name: "Velocity Curve", offset: 19, range: [0, 7], automatable: false, display: "value + 1" }
+      - { id: "aftertouch_curve", name: "After Touch Curve", offset: 20, range: [0, 7], automatable: false, display: "value + 1" }
+      - repeat: { as: note, from: 0, count: 12, stride: 1, base: 7 }
+        section: User Scale
+        parameters:
+          - { id: "user_scale", name: "User Scale {key_name(note)}", offset: 0, range: [-50, 50], signed: true, automatable: false }
+
+  # The two drum kits (Table 4): 60 indices of 7 bytes each, kit 1 then kit 2. Byte 6 of each
+  # index is reserved (00). Where the unit and the manual disagree, the unit wins:
+  #   - instruments are the 114 sounds of the Drum Sound list, 0 = Fat Kick (Table 4 says 00 = Off,
+  #     01-6F internal, 70 and up a card's; the factory kits use 113, Orch Hit). Card sounds (up to
+  #     100, NOTE 13-1) aren't checked, so the range leaves room for them; they show as the last name
+  #   - level and decay go to +-99 (Table 4: -50..50): 70 factory indices store a level beyond 50,
+  #     and the panel shows them (p. 117: L+65)
+  # Parameter numbers: Table 8-2's number x 128 + the index (kit 2 from 60). Received in Global
+  # mode only (p. 123); not yet tried on the unit, as each change writes its memory.
+  drums:
+    label: Drum Kits
+    size: 840
+    recall: false
+    send: drums_dump           # received in any mode; writes both kits into memory
+    request: drums_request
+    param_message: drum_param_change
+    modes: { param: 5 }
+    plays_on: [ device_id ]    # a program in Drums mode plays its kit on the global channel
+    # A kit per card, a row per index; picking a row plays its key, to hear the instrument.
+    cards:
+      - { title: Kit 1, table: i1, play: kit1.key, summary: "60 instruments" }
+      - { title: Kit 2, table: i2, play: kit2.key, summary: "60 instruments" }
+    parameters:
+      - repeat: { as: i1, from: 0, count: 60, stride: 7, base: 0 }
+        section: "Kit 1 #{i1}"
+        caption: { row: "#{i1}", column: "Kit 1" }
+        table: [kit1.sound, kit1.key, kit1.tune, kit1.level, kit1.decay, kit1.pan, kit1.exclusive]
+        param_base: 0
+        param_stride: 1
+        parameters:
+          - { id: "kit1.n{i1}.sound", name: "Instrument", widget: menu, offset: 0, range: [0, 213], param: 128, enum: drum_sound }
+          - { id: "kit1.n{i1}.key", name: "Key", offset: 1, range: [12, 115], param: 256, display: "note(value)" }
+          - { id: "kit1.n{i1}.pan", name: "Pan", offset: 2, bits: { shift: 0, width: 4 }, range: [0, 15], param: 768, display: "pan_ab(value)" }
+          - { id: "kit1.n{i1}.exclusive", name: "Exclusive Assign", label: "Exclusive", widget: menu, offset: 2, bits: { shift: 4, width: 4 }, range: [0, 10], param: 896, enum: ["Off", "Group 1", "Group 2", "Group 3", "Group 4", "Group 5", "Group 6", "Group 7", "Group 8", "Group 9", "SLF"] }
+          - { id: "kit1.n{i1}.tune", name: "Tune", offset: 3, range: [-120, 120], signed: true, param: 384 }
+          - { id: "kit1.n{i1}.level", name: "Level", widget: slider, offset: 4, range: [-99, 99], signed: true, param: 512 }
+          - { id: "kit1.n{i1}.decay", name: "Decay", offset: 5, range: [-99, 99], signed: true, param: 640 }
+      - repeat: { as: i2, from: 0, count: 60, stride: 7, base: 420 }
+        section: "Kit 2 #{i2}"
+        caption: { row: "#{i2}", column: "Kit 2" }
+        table: [kit2.sound, kit2.key, kit2.tune, kit2.level, kit2.decay, kit2.pan, kit2.exclusive]
+        param_base: 60
+        param_stride: 1
+        parameters:
+          - { id: "kit2.n{i2}.sound", name: "Instrument", widget: menu, offset: 0, range: [0, 213], param: 128, enum: drum_sound }
+          - { id: "kit2.n{i2}.key", name: "Key", offset: 1, range: [12, 115], param: 256, display: "note(value)" }
+          - { id: "kit2.n{i2}.pan", name: "Pan", offset: 2, bits: { shift: 0, width: 4 }, range: [0, 15], param: 768, display: "pan_ab(value)" }
+          - { id: "kit2.n{i2}.exclusive", name: "Exclusive Assign", label: "Exclusive", widget: menu, offset: 2, bits: { shift: 4, width: 4 }, range: [0, 10], param: 896, enum: ["Off", "Group 1", "Group 2", "Group 3", "Group 4", "Group 5", "Group 6", "Group 7", "Group 8", "Group 9", "SLF"] }
+          - { id: "kit2.n{i2}.tune", name: "Tune", offset: 3, range: [-120, 120], signed: true, param: 384 }
+          - { id: "kit2.n{i2}.level", name: "Level", widget: slider, offset: 4, range: [-99, 99], signed: true, param: 512 }
+          - { id: "kit2.n{i2}.decay", name: "Decay", offset: 5, range: [-99, 99], signed: true, param: 640 }
+
+  # Multi mode's tracks (pp. 84-92): what a sequencer sets on each channel, kept with the project and
+  # sent on load (a GM System On, then every track), since the unit can't store or send them. Not a
+  # dump of the unit's: 7 bytes per track, in this order. The defaults are GM On's (p. 84).
+  tracks:
+    label: Multi
+    size: 112
+    send: parameters
+    send_first: gm_on
+    modes: { send: 4, param: 4 }
+    cards:
+      - { title: Tracks, table: track, summary: "16 tracks, channels 1-16" }
+    parameters:
+      - repeat: { as: track, from: 1, count: 16, stride: 7, base: 0 }
+        section: "Track {track}"
+        caption: { row: "{track}", title: "Track {track}", column: "Track" }
+        table: [on, program, level, pan, transpose, detune, bend]
+        param_base: 0
+        param_stride: 1
+        parameters:
+          - { id: "on", name: "Track {track} On", label: "On", widget: switch, offset: 0, range: [0, 1], default: 1, param: 0, message: track_program, enum: ["Off", "On"] }
+          - { id: "program", name: "Track {track} Program", label: "Program", widget: menu, offset: 1, range: [0, 228], default: "if({track} == 10, 228, 100)", param: 0, message: track_program, display: "program_ref(value)", names: { area: program_memory, then: gm_programs } }
+          - { id: "level", name: "Track {track} Level", label: "Level", widget: slider, offset: 2, range: [0, 127], default: 100, param: 0, message: track_level }
+          - { id: "pan", name: "Track {track} Pan", label: "Pan", widget: menu, offset: 3, range: [0, 11], default: "if({track} == 10, 11, 5)", param: 0, message: track_pan, enum: ["A", "9:1", "8:2", "7:3", "6:4", "5:5", "4:6", "3:7", "2:8", "1:9", "B", "Prg"] }
+          - { id: "transpose", name: "Track {track} Transpose", label: "Transpose", offset: 4, range: [-24, 24], signed: true, param: 0, message: track_transpose, display: "signed(value)" }
+          - { id: "detune", name: "Track {track} Detune", label: "Detune", offset: 5, range: [-50, 50], signed: true, param: 0, message: track_detune, display: "signed(value)" }
+          - { id: "bend", name: "Track {track} Bend Range", label: "Bend", offset: 6, range: [0, 12], default: "if({track} == 10, 0, 2)", param: 0, message: track_bend, display: "signed(value)" }
+
+  # The multi setup (Table 5): Multi mode's effects, the program's 29-byte effect layout (*9). The
+  # tracks above aren't in the dump. Parameter change isn't received in Multi mode (p. 123), so it's
+  # edited by its dump, which writes the unit's one multi setup (as editing it on the panel does):
+  # read from the unit and shown beside the tracks, not saved with the project.
+  multi:
+    label: Multi Effects
+    size: 29
+    recall: false
+    shown_with: tracks
+    send: multi_dump           # received in any mode; writes the unit's multi setup
+    request: multi_request
+    parameters:
+      - { id: "fx1.type", label: "Type", widget: menu, name: "Effect 1 Type", offset: 0, range: [0, 47], enum: ["Off", "Hall", "Ensemble Hall", "Concert Hall", "Room", "Large Room", "Live Stage", "Wet Plate", "Dry Plate", "Spring Reverb", "Early Reflection 1", "Early Reflection 2", "Early Reflection 3", "Stereo Delay", "Cross Delay", "Dual Mono Delay", "Multi Tap Delay 1", "Multi Tap Delay 2", "Multi Tap Delay 3", "Stereo Chorus 1", "Stereo Chorus 2", "Quadrature Chorus", "Cross Over Chorus", "Harmonic Chorus", "Symphonic Ensemble", "Flanger 1", "Flanger 2", "Cross Over Flanger", "Exciter", "Enhancer", "Distortion", "Over Drive", "Stereo Phaser 1", "Stereo Phaser 2", "Rotary Speaker", "Auto Pan", "Tremolo", "Parametric EQ", "Chorus-Delay", "Flanger-Delay", "Delay/Hall", "Delay/Room", "Delay/Chorus", "Delay/Flanger", "Delay/Distortion", "Delay/Over Drive", "Delay/Phaser", "Delay/Rotary Speaker"], group: "Effect 1" }
+      - { id: "fx1.on_l", name: "Effect 1 L-Ch", label: "L-Ch", widget: switch, offset: 8, bits: { shift: 0, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Effect 1" }   # *9-2 bits 0-3; sent by the dump (the on/off parameter changes set the effect, not a channel)
+      - { id: "fx1.on_r", name: "Effect 1 R-Ch", label: "R-Ch", widget: switch, offset: 8, bits: { shift: 1, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Effect 1" }
+      - { id: "fx2.type", label: "Type", widget: menu, name: "Effect 2 Type", offset: 1, range: [0, 47], enum: ["Off", "Hall", "Ensemble Hall", "Concert Hall", "Room", "Large Room", "Live Stage", "Wet Plate", "Dry Plate", "Spring Reverb", "Early Reflection 1", "Early Reflection 2", "Early Reflection 3", "Stereo Delay", "Cross Delay", "Dual Mono Delay", "Multi Tap Delay 1", "Multi Tap Delay 2", "Multi Tap Delay 3", "Stereo Chorus 1", "Stereo Chorus 2", "Quadrature Chorus", "Cross Over Chorus", "Harmonic Chorus", "Symphonic Ensemble", "Flanger 1", "Flanger 2", "Cross Over Flanger", "Exciter", "Enhancer", "Distortion", "Over Drive", "Stereo Phaser 1", "Stereo Phaser 2", "Rotary Speaker", "Auto Pan", "Tremolo", "Parametric EQ", "Chorus-Delay", "Flanger-Delay", "Delay/Hall", "Delay/Room", "Delay/Chorus", "Delay/Flanger", "Delay/Distortion", "Delay/Over Drive", "Delay/Phaser", "Delay/Rotary Speaker"], group: "Effect 2" }
+      - { id: "fx2.on_l", name: "Effect 2 L-Ch", label: "L-Ch", widget: switch, offset: 8, bits: { shift: 2, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Effect 2" }
+      - { id: "fx2.on_r", name: "Effect 2 R-Ch", label: "R-Ch", widget: switch, offset: 8, bits: { shift: 3, width: 1 }, range: [0, 1], automatable: false, enum: ["Off", "On"], group: "Effect 2" }
+      - { id: "fx1.balance_l", label: "Balance L", name: "Effect 1 L Balance", offset: 2, range: [0, 100], group: "Effect 1" }
+      - { id: "fx1.balance_r", label: "Balance R", name: "Effect 1 R Balance", offset: 3, range: [0, 100], group: "Effect 1" }
+      - { id: "fx2.balance_l", label: "Balance L", name: "Effect 2 L Balance", offset: 4, range: [0, 100], group: "Effect 2" }
+      - { id: "fx2.balance_r", label: "Balance R", name: "Effect 2 R Balance", offset: 5, range: [0, 100], group: "Effect 2" }
+      - { id: "fx.placement", name: "Effect Placement", label: "Placement", widget: menu, offset: 8, bits: { shift: 4, width: 2 }, range: [0, 2], automatable: false, enum: ["Serial", "Parallel 1", "Parallel 2"], group: "Routing" }   # *9-2 bits 4-5; sent by the dump
+      - { id: "fx.out3_pan", label: "Out 3 Pan", name: "Output 3 Pan", offset: 6, range: [0, 101], display: "fx_pan(value)", group: "Routing" }
+      - { id: "fx.out4_pan", label: "Out 4 Pan", name: "Output 4 Pan", offset: 7, range: [0, 101], display: "fx_pan(value)", group: "Routing" }
+      - { id: "fx1.mod_source", label: "Mod Source", name: "Effect 1 Mod Source", offset: 17, range: [0, 15], enum: ["None", "Joystick +Y", "Joystick -Y", "After Touch", "Pedal 1", "Pedal 2", "VDA EG"], group: "Effect 1" }
+      - { id: "fx1.mod_amount", label: "Mod Amount", name: "Effect 1 Mod Amount", offset: 18, range: [-15, 15], signed: true, group: "Effect 1" }
+      - { id: "fx2.mod_source", label: "Mod Source", name: "Effect 2 Mod Source", offset: 27, range: [0, 15], enum: ["None", "Joystick +Y", "Joystick -Y", "After Touch", "Pedal 1", "Pedal 2", "VDA EG"], group: "Effect 2" }
+      - { id: "fx2.mod_amount", label: "Mod Amount", name: "Effect 2 Mod Amount", offset: 28, range: [-15, 15], signed: true, group: "Effect 2" }
+      - { id: "fx1.params", name: "Effect 1", offset: 9, length: 8, raw: true, union: effect, union_on: "fx1.type" }
+      - { id: "fx2.params", name: "Effect 2", offset: 19, length: 8, raw: true, union: effect, union_on: "fx2.type" }
+
+# Effect parameters (*9-3, p. 129): the 8 bytes after each effect's mod amount mean different things
+# for each effect type. Offsets are within the 8 bytes; L/H pairs are 16-bit little-endian values;
+# bytes and bits a type doesn't describe (the manual's NUL bytes, MG status bits it fixes) are kept
+# as stored. Parameter-change numbers (Table 6-1: Parameter 1-7) aren't mapped to bytes in the
+# manual, so these are edited through the program dump until they're checked on the unit.
+unions:
+  effect:
+    - values: [1, 2, 3]   # 1-3 Hall, Ensemble Hall, Concert Hall
+      parameters:
+        - { id: "reverb_time", name: "Reverb Time", offset: 0, range: [0, 97], display: "0.2 + value * 0.1" }
+        - { id: "high_damp", name: "High Damp", offset: 2, range: [0, 99] }
+        - { id: "pre_delay", name: "Pre Delay", offset: 3, range: [0, 200] }
+        - { id: "er_level", name: "E.R. Level", offset: 4, range: [0, 99] }
+        - { id: "eq_high", name: "EQ High", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_low", name: "EQ Low", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [4, 5, 6]   # 4-6 Room, Large Room, Live Stage: reverb time to 4.9 s
+      parameters:
+        - { id: "reverb_time", name: "Reverb Time", offset: 0, range: [0, 47], display: "0.2 + value * 0.1" }
+        - { id: "high_damp", name: "High Damp", offset: 2, range: [0, 99] }
+        - { id: "pre_delay", name: "Pre Delay", offset: 3, range: [0, 200] }
+        - { id: "er_level", name: "E.R. Level", offset: 4, range: [0, 99] }
+        - { id: "eq_high", name: "EQ High", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_low", name: "EQ Low", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [7, 8, 9]   # 7-9 Wet Plate, Dry Plate, Spring Reverb
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay", offset: 0, word: "le16", range: [0, 500] }
+        - { id: "er_level", name: "E.R. Level", offset: 2, range: [0, 10] }   # manual 1..10; one factory Wet Plate stores 0
+        - { id: "reverb_time", name: "Reverb Time", offset: 3, range: [0, 99] }
+        - { id: "high_damp", name: "High Damp", offset: 4, range: [0, 99] }
+        - { id: "eq_low", name: "EQ Low", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_high", name: "EQ High", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [10, 11, 12]   # 10-12 Early Reflection 1-3
+      parameters:
+        - { id: "er_time", name: "E.R. Time", offset: 0, range: [0, 70], display: "100 + value * 10" }
+        - { id: "pre_delay", name: "Pre Delay", offset: 1, range: [0, 200] }
+        - { id: "eq_high", name: "EQ High", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_low", name: "EQ Low", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [13, 14]   # 13-14 Stereo Delay, Cross Delay
+      parameters:
+        - { id: "delay_l", name: "Delay Time L", offset: 0, word: "le16", range: [0, 500] }
+        - { id: "feedback", name: "Feedback", offset: 2, range: [-99, 99], signed: true }
+        - { id: "high_damp", name: "High Damp", offset: 3, range: [0, 99] }
+        - { id: "delay_r", name: "Delay Time R", offset: 4, word: "le16", range: [0, 500] }
+        - { id: "eq_high", name: "EQ High", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_low", name: "EQ Low", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [15]   # 15 Dual Mono Delay
+      parameters:
+        - { id: "delay_l", name: "Delay Time L", offset: 0, word: "le16", range: [0, 500], group: "Left" }
+        - { id: "feedback_l", name: "Feedback L", offset: 2, range: [-99, 99], signed: true, group: "Left" }
+        - { id: "high_damp_l", name: "High Damp L", offset: 3, range: [0, 99], group: "Left" }
+        - { id: "delay_r", name: "Delay Time R", offset: 4, word: "le16", range: [0, 500], group: "Right" }
+        - { id: "feedback_r", name: "Feedback R", offset: 6, range: [-99, 99], signed: true, group: "Right" }
+        - { id: "high_damp_r", name: "High Damp R", offset: 7, range: [0, 99], group: "Right" }
+    - values: [16, 17, 18]   # 16-18 Multi Tap Delay 1-3
+      parameters:
+        - { id: "delay_1", name: "Delay Time 1", offset: 0, word: "le16", range: [0, 500] }
+        - { id: "delay_2", name: "Delay Time 2", offset: 2, word: "le16", range: [0, 500] }
+        - { id: "feedback", name: "Feedback", offset: 4, range: [-99, 99], signed: true }
+        - { id: "eq_low", name: "EQ Low", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_high", name: "EQ High", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [19, 20]   # 19-20 Stereo Chorus 1, 2 (MG status bits 1-2 are fixed: the manual prints 1, 0 for both, but factory Stereo Chorus 2 programs clear bit 1, like Phaser 2 and Tremolo)
+      parameters:
+        - { id: "mod_depth", name: "Mod Depth", offset: 0, range: [0, 99] }
+        - { id: "mod_speed", name: "Mod Speed", offset: 1, range: [0, 216], display: "fx_speed(value)" }
+        - { id: "waveform", name: "Waveform", offset: 2, bits: { shift: 0, width: 1 }, range: [0, 1], enum: ["Sine", "Triangle"] }
+        - { id: "delay", name: "Delay Time", offset: 4, range: [0, 200] }
+        - { id: "eq_high", name: "EQ High", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_low", name: "EQ Low", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [21, 22]   # 21-22 Quadrature Chorus, Cross Over Chorus
+      parameters:
+        - { id: "delay_l", name: "Delay Time L", offset: 0, range: [0, 250] }
+        - { id: "delay_r", name: "Delay Time R", offset: 1, range: [0, 250] }
+        - { id: "mod_speed", name: "Mod Speed", offset: 2, range: [1, 99] }
+        - { id: "mod_depth", name: "Mod Depth", offset: 3, range: [0, 99] }
+        - { id: "mod_waveform", name: "Mod Waveform", offset: 4, range: [-21, 20], signed: true, display: "fx_waveform(value)" }
+        - { id: "eq_low", name: "EQ Low", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_high", name: "EQ High", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [23]   # 23 Harmonic Chorus
+      parameters:
+        - { id: "delay_l", name: "Delay Time L", offset: 0, word: "le16", range: [0, 500] }
+        - { id: "delay_r", name: "Delay Time R", offset: 2, word: "le16", range: [0, 500] }
+        - { id: "mod_speed", name: "Mod Speed", offset: 4, range: [1, 99] }
+        - { id: "mod_depth", name: "Mod Depth", offset: 5, range: [0, 99] }
+        - { id: "split_point", name: "Filter Split Point", offset: 6, range: [0, 18] }
+    - values: [24]   # 24 Symphonic Ensemble
+      parameters:
+        - { id: "mod_depth", name: "Mod Depth", offset: 0, range: [0, 99] }
+        - { id: "eq_high", name: "EQ High", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_low", name: "EQ Low", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [25, 26, 27]   # 25-27 Flanger 1, 2, Cross Over Flanger
+      parameters:
+        - { id: "delay", name: "Delay Time", offset: 0, range: [0, 200] }
+        - { id: "mod_depth", name: "Mod Depth", offset: 1, range: [0, 99] }
+        - { id: "mod_speed", name: "Mod Speed", offset: 2, range: [1, 99] }
+        - { id: "resonance", name: "Resonance", offset: 3, range: [-99, 99], signed: true }
+        - { id: "eq_low", name: "EQ Low", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_high", name: "EQ High", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [28]   # 28 Exciter
+      parameters:
+        - { id: "blend", name: "Blend", offset: 0, range: [-99, 99], signed: true }
+        - { id: "emphatic_point", name: "Emphatic Point", offset: 1, range: [0, 9], display: "value + 1" }
+        - { id: "eq_high", name: "EQ High", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_low", name: "EQ Low", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [29]   # 29 Enhancer
+      parameters:
+        - { id: "harmonic_density", name: "Harmonic Density", offset: 0, range: [1, 99] }
+        - { id: "hot_spot", name: "Hot Spot", offset: 1, range: [1, 20] }
+        - { id: "stereo_width", name: "Stereo Width", offset: 2, range: [0, 99] }
+        - { id: "delay", name: "Delay", offset: 3, range: [1, 99] }
+        - { id: "eq_low", name: "EQ Low", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_high", name: "EQ High", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [30, 31]   # 30-31 Distortion, Over Drive
+      parameters:
+        - { id: "drive", name: "Drive", offset: 0, range: [1, 111] }
+        - { id: "hot_spot", name: "Hot Spot", offset: 1, range: [0, 99] }
+        - { id: "resonance", name: "Resonance", offset: 2, range: [0, 99] }
+        - { id: "out_level", name: "Out Level", offset: 3, range: [0, 99] }
+        - { id: "eq_low", name: "EQ Low", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_high", name: "EQ High", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [32, 33]   # 32-33 Stereo Phaser 1, 2 (MG status bit 1 is fixed: 1 for Phaser 1, 0 for 2; the manual prints depth "00~63 : 01~99")
+      parameters:
+        - { id: "mod_depth", name: "Mod Depth", offset: 0, range: [0, 99] }
+        - { id: "mod_speed", name: "Mod Speed", offset: 1, range: [0, 216], display: "fx_speed(value)" }
+        - { id: "waveform", name: "Waveform", offset: 2, bits: { shift: 0, width: 1 }, range: [0, 1], enum: ["Sine", "Triangle"] }
+        - { id: "feedback", name: "Feedback", offset: 3, range: [-99, 99], signed: true }
+        - { id: "manual", name: "Manual", offset: 4, range: [0, 99] }
+    - values: [34]   # 34 Rotary Speaker
+      parameters:
+        - { id: "vibrato_depth", name: "Vibrato Depth", offset: 0, range: [0, 15] }
+        - { id: "acceleration", name: "Acceleration", offset: 1, range: [1, 15] }
+        - { id: "slow_speed", name: "Slow Speed", offset: 2, range: [1, 99] }
+        - { id: "fast_speed", name: "Fast Speed", offset: 3, range: [1, 99] }
+    - values: [35, 36]   # 35-36 Auto Pan, Tremolo (MG status bit 1 is fixed: 1 for Auto Pan, 0 for Tremolo)
+      parameters:
+        - { id: "depth", name: "Depth", offset: 0, range: [0, 99] }
+        - { id: "speed", name: "Speed", offset: 1, range: [0, 216], display: "fx_speed(value)" }
+        - { id: "waveform", name: "Waveform", offset: 2, bits: { shift: 0, width: 1 }, range: [0, 1], enum: ["Sine", "Triangle"] }
+        - { id: "shape", name: "Shape", offset: 3, range: [-99, 99], signed: true }
+        - { id: "eq_high", name: "EQ High", offset: 6, range: [-12, 12], signed: true, group: "EQ" }
+        - { id: "eq_low", name: "EQ Low", offset: 7, range: [-12, 12], signed: true, group: "EQ" }
+    - values: [37]   # 37 Parametric EQ
+      parameters:
+        - { id: "low_freq", name: "Low Freq", offset: 0, range: [0, 29], group: "Low" }
+        - { id: "low_gain", name: "Low Gain", offset: 1, range: [-12, 12], signed: true, group: "Low" }
+        - { id: "mid_freq", name: "Mid Freq", offset: 2, range: [0, 99], group: "Mid" }
+        - { id: "mid_gain", name: "Mid Gain", offset: 3, range: [-12, 12], signed: true, group: "Mid" }
+        - { id: "mid_width", name: "Mid Width", offset: 4, range: [0, 99], group: "Mid" }
+        - { id: "high_freq", name: "High Freq", offset: 5, range: [0, 29], group: "High" }
+        - { id: "high_gain", name: "High Gain", offset: 6, range: [-12, 12], signed: true, group: "High" }
+    - values: [38, 39]   # 38-39 Chorus-Delay, Flanger-Delay (delay time in 2 ms steps)
+      parameters:
+        - { id: "chorus.delay", name: "Delay Time", offset: 0, range: [0, 50], group: "Chorus" }
+        - { id: "chorus.mod_speed", name: "Mod Speed", offset: 1, range: [1, 99], group: "Chorus" }
+        - { id: "chorus.mod_depth", name: "Mod Depth", offset: 2, range: [0, 99], group: "Chorus" }
+        - { id: "chorus.feedback", name: "Feedback", offset: 3, range: [-99, 99], signed: true, group: "Chorus" }
+        - { id: "delay.time", name: "Delay Time", offset: 4, range: [0, 225], display: "value * 2", group: "Delay" }
+        - { id: "delay.feedback", name: "Feedback", offset: 5, range: [-99, 99], signed: true, group: "Delay" }
+    - values: [40]   # 40 Delay/Hall
+      parameters:
+        - { id: "delay.time", name: "Delay Time", offset: 0, word: "le16", range: [0, 500], group: "Delay" }
+        - { id: "delay.feedback", name: "Feedback", offset: 2, range: [-99, 99], signed: true, group: "Delay" }
+        - { id: "delay.high_damp", name: "High Damp", offset: 3, range: [0, 99], group: "Delay" }
+        - { id: "reverb.time", name: "Reverb Time", offset: 4, range: [0, 97], display: "0.2 + value * 0.1", group: "Hall" }
+        - { id: "reverb.high_damp", name: "High Damp", offset: 6, range: [0, 99], group: "Hall" }
+        - { id: "reverb.pre_delay", name: "Pre Delay", offset: 7, range: [0, 150], group: "Hall" }
+    - values: [41]   # 41 Delay/Room: reverb time to 4.9 s
+      parameters:
+        - { id: "delay.time", name: "Delay Time", offset: 0, word: "le16", range: [0, 500], group: "Delay" }
+        - { id: "delay.feedback", name: "Feedback", offset: 2, range: [-99, 99], signed: true, group: "Delay" }
+        - { id: "delay.high_damp", name: "High Damp", offset: 3, range: [0, 99], group: "Delay" }
+        - { id: "reverb.time", name: "Reverb Time", offset: 4, range: [0, 47], display: "0.2 + value * 0.1", group: "Room" }
+        - { id: "reverb.high_damp", name: "High Damp", offset: 6, range: [0, 99], group: "Room" }
+        - { id: "reverb.pre_delay", name: "Pre Delay", offset: 7, range: [0, 150], group: "Room" }
+    - values: [42]   # 42 Delay/Chorus (MG status bits 1-2 fixed at 0; feedback fixed at 0)
+      parameters:
+        - { id: "delay.time", name: "Delay Time", offset: 0, word: "le16", range: [0, 500], group: "Delay" }
+        - { id: "delay.feedback", name: "Feedback", offset: 2, range: [-99, 99], signed: true, group: "Delay" }
+        - { id: "delay.high_damp", name: "High Damp", offset: 3, range: [0, 99], group: "Delay" }
+        - { id: "chorus.depth", name: "Depth", offset: 4, range: [0, 99], group: "Chorus" }
+        - { id: "chorus.speed", name: "Speed", offset: 5, range: [0, 216], display: "fx_speed(value)", group: "Chorus" }
+        - { id: "chorus.waveform", name: "Waveform", offset: 6, bits: { shift: 0, width: 1 }, range: [0, 1], enum: ["Sine", "Triangle"], group: "Chorus" }
+    - values: [43]   # 43 Delay/Flanger (MG status fixed: triangle 0, bit 2 set for the flanger)
+      parameters:
+        - { id: "delay.time", name: "Delay Time", offset: 0, word: "le16", range: [0, 500], group: "Delay" }
+        - { id: "delay.feedback", name: "Feedback", offset: 2, range: [-99, 99], signed: true, group: "Delay" }
+        - { id: "delay.high_damp", name: "High Damp", offset: 3, range: [0, 99], group: "Delay" }
+        - { id: "flanger.depth", name: "Depth", offset: 4, range: [0, 99], group: "Flanger" }
+        - { id: "flanger.speed", name: "Speed", offset: 5, range: [0, 216], display: "fx_speed(value)", group: "Flanger" }
+        - { id: "flanger.feedback", name: "Feedback", offset: 7, range: [-99, 99], signed: true, group: "Flanger" }
+    - values: [44, 45]   # 44-45 Delay/Distortion, Delay/Over Drive
+      parameters:
+        - { id: "delay.time", name: "Delay Time", offset: 0, word: "le16", range: [0, 500], group: "Delay" }
+        - { id: "delay.feedback", name: "Feedback", offset: 2, range: [-99, 99], signed: true, group: "Delay" }
+        - { id: "drive", name: "Drive", offset: 3, range: [1, 111], group: "Distortion" }
+        - { id: "hot_spot", name: "Hot Spot", offset: 4, range: [1, 99], group: "Distortion" }
+        - { id: "resonance", name: "Resonance", offset: 5, range: [0, 99], group: "Distortion" }
+        - { id: "out_level", name: "Out Level", offset: 6, range: [1, 99], group: "Distortion" }
+    - values: [46]   # 46 Delay/Phaser
+      parameters:
+        - { id: "delay.time", name: "Delay Time", offset: 0, word: "le16", range: [0, 500], group: "Delay" }
+        - { id: "delay.feedback", name: "Feedback", offset: 2, range: [-99, 99], signed: true, group: "Delay" }
+        - { id: "delay.high_damp", name: "High Damp", offset: 3, range: [0, 99], group: "Delay" }
+        - { id: "phaser.depth", name: "Depth", offset: 4, range: [0, 99], group: "Phaser" }
+        - { id: "phaser.speed", name: "Speed", offset: 5, range: [0, 216], display: "fx_speed(value)", group: "Phaser" }
+        - { id: "phaser.feedback", name: "Feedback", offset: 6, range: [-99, 99], signed: true, group: "Phaser" }
+    - values: [47]   # 47 Delay/Rotary Speaker
+      parameters:
+        - { id: "delay.time", name: "Delay Time", offset: 0, word: "le16", range: [0, 500], group: "Delay" }
+        - { id: "delay.feedback", name: "Feedback", offset: 2, range: [-99, 99], signed: true, group: "Delay" }
+        - { id: "rotary.acceleration", name: "Acceleration", offset: 3, range: [1, 15], group: "Rotary Speaker" }
+        - { id: "rotary.slow_speed", name: "Slow Speed", offset: 4, range: [1, 99], group: "Rotary Speaker" }
+        - { id: "rotary.fast_speed", name: "Fast Speed", offset: 5, range: [1, 99], group: "Rotary Speaker" }
+
+areas:
+  program_memory:     { request: all_programs_request, dump: all_programs_dump, bank: 0, size: 172, count: 100 }
+  combination_memory: { request: all_combinations_request, dump: all_combinations_dump, bank: 0, size: 128, count: 100 }
+
+banks:
+  programs:     { label: "Programs A00-A99",     patch: program,     area: program_memory,     slot_names: "A{index:02}", store: program_write }
+  combinations: { label: "Combinations A00-A99", patch: combination, area: combination_memory, slot_names: "A{index:02}", store: combination_write }
+
+# The all-data dump (50H), owner's manual NOTE 10: global, drums, all combinations, all programs and
+# the multi setup, end to end and packed as one 7-in-8 stream. The manual counts 164-byte programs
+# (34,389 bytes); firmware 1.13's are 172, which makes the 35,310 bytes captured 2026-10-26, whose
+# global, combination and program parts are byte for byte the global, all-combinations and
+# all-programs dumps captured a minute apart; its multi setup is byte for byte the multi dump
+# requested 2026-11-06 (its drums aren't: they changed in between, most likely when the factory
+# data was loaded that evening).
+combined:
+  all_data:
+    label: All data
+    request: all_data_request
+    dump: all_data_dump
+    parts:
+      - { patch: global }
+      - { patch: drums }
+      - { area: combination_memory }
+      - { area: program_memory }
+      - { patch: multi }

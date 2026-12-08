@@ -1,0 +1,1337 @@
+# Roland TD-27 Drum Sound Module
+#
+# From the TD-27 MIDI Implementation (version 1.01, Apr. 13 2021; the file TD-27_MIDI_Imple_eng04_W):
+# the exclusive messages (pp. 5-6, 10), the parameter address map (pp. 11-55) and its MFX, room and
+# V-Edit variants; and from its Data List (the file TD-27_Data_List_eng04_W): the instrument list
+# (pp. 51-56), 729 presets in 31 groups, which name the instruments and choose each one's V-Edit
+# settings. Written before the unit arrived: nothing here is checked against a TD-27 yet.
+#
+# What the map says:
+#   - Model ID 00 00 00 63; Data Request 1 (RQ1) and Data Set 1 (DT1) with 4-byte addresses and
+#     sizes; device ID 10H-1FH (17-32, 17 by default); data over 256 bytes in packets of 256 or
+#     less, about 20 ms apart (p. 6).
+#   - Values marked # in the map are split over several bytes, a nibble each, most significant
+#     first: 4 bytes for a 16-bit value (word: nib4), 2 for an 8-bit one (word: nib2).
+#   - A kit is 13 kinds of block at 04 00 00 00 + (kit - 1) x 00 02 00 00 (kits 1-100): common,
+#     MIDI, master compressor and EQ, 3 MFX, then for each of the 24 inputs (pad heads, rims, the
+#     ride's edge and bell) its pad settings, main and sub instrument and their V-Edit, then the
+#     12 pads' compressors, the room and the overhead. Here a kit's image is those blocks end to
+#     end, each input's five together (166 bytes), so an input is one row of the editor's table.
+#   - The setup (01 00 00 00), 8 trigger banks (02 0n 00 00) and 32 set lists (03 0n m0 00).
+#
+# To check on the unit (the plugin's first session with it):
+#   - Whether a kit can be asked for whole (one RQ1 for 00 01 70 53 from its address; the map says
+#     requests use "a fixed starting address and size") or only a block at a time.
+#   - How negative values sit in their nibbles: taken as two's complement (as on the TD-10), the
+#     map doesn't say.
+#   - A user sample (Inst Bank: User Sample) uses the instrument number for U001-U500, but the
+#     editor names it, and picks its V-Edit settings, as the preset of that number.
+#   - The MIDI channel lists read "1 - 15, GLOBAL" for 17 values (0-16): shown as the plain value.
+#   - The system MIDI channel kits are chosen on isn't in the map, so there's no kit select yet.
+
+schema: patchscribe/device/v0
+id: roland.td27
+manufacturer: Roland
+model: TD-27
+status: experimental
+authors: [ "Jeff Boone" ]
+docs: [ "TD-27 MIDI Implementation (version 1.01): exclusive messages (pp. 5-6, 10) and the parameter address map (pp. 11-55)", "TD-27 Data List: the instrument list (pp. 51-56)" ]
+editor: cards
+
+midi:
+  device_id:
+    name: Device ID
+    default: 0x10              # 17 on the panel (p. 5)
+    range: [0x10, 0x1F]
+    display: "value + 1"
+  identify: { request: device_inquiry, reply: identity_reply }
+  timing:
+    bytes_per_second: 3125
+    gap_after_message_ms: 20   # p. 6: packets about 20 ms apart
+    gap_after_bulk_ms: 100
+
+# Address space: 4 bytes of 7 bits; data bytes go as they are, the # values already in nibbles.
+addressing:
+  address_bytes: 4
+  address_bits: 7
+  max_data_per_message: 256    # p. 6
+
+messages:
+  device_inquiry: "F0 7E 7F 06 01 F7"
+  identity_reply: "F0 7E {dev} 06 02 41 63 03 00 00 {data} F7"   # p. 10: Roland, family 63 03, number 00 00, then the version
+  request:  "F0 41 {dev} 00 00 00 63 11 {address} {size} {checksum:roland(address, size)} F7"   # RQ1
+  data_set: "F0 41 {dev} 00 00 00 63 12 {address} {data} {checksum:roland(address, data)} F7"   # DT1
+
+areas:
+  kit_memory:
+    address: 04 00 00 00
+    size: 4945
+    count: 100
+    stride: 00 02 00 00
+    request_size: 00 01 70 53     # from the common block to the overhead's end; unchecked
+    blocks:
+      - { at: "00 00 00", size: 52 }    # common
+      - { at: "00 01 00", size: 164 }   # MIDI
+      - { at: "00 03 00", size: 23 }    # master compressor
+      - { at: "00 04 00", size: 19 }    # master EQ
+      - { at: "00 10 00", size: 134, count: 3, stride: "00 02 00" }   # MFX 1-3
+      - { at: "00 20 00", size: 46 }     # input 1: pad common
+      - { at: "00 40 00", size: 27 }     #   main instrument
+      - { at: "00 60 00", size: 27 }     #   sub instrument
+      - { at: "01 00 00", size: 33 }     #   main V-Edit
+      - { at: "01 20 00", size: 33 }     #   sub V-Edit
+      - { at: "00 21 00", size: 46 }     # input 2: pad common
+      - { at: "00 41 00", size: 27 }     #   main instrument
+      - { at: "00 61 00", size: 27 }     #   sub instrument
+      - { at: "01 01 00", size: 33 }     #   main V-Edit
+      - { at: "01 21 00", size: 33 }     #   sub V-Edit
+      - { at: "00 22 00", size: 46 }     # input 3: pad common
+      - { at: "00 42 00", size: 27 }     #   main instrument
+      - { at: "00 62 00", size: 27 }     #   sub instrument
+      - { at: "01 02 00", size: 33 }     #   main V-Edit
+      - { at: "01 22 00", size: 33 }     #   sub V-Edit
+      - { at: "00 23 00", size: 46 }     # input 4: pad common
+      - { at: "00 43 00", size: 27 }     #   main instrument
+      - { at: "00 63 00", size: 27 }     #   sub instrument
+      - { at: "01 03 00", size: 33 }     #   main V-Edit
+      - { at: "01 23 00", size: 33 }     #   sub V-Edit
+      - { at: "00 24 00", size: 46 }     # input 5: pad common
+      - { at: "00 44 00", size: 27 }     #   main instrument
+      - { at: "00 64 00", size: 27 }     #   sub instrument
+      - { at: "01 04 00", size: 33 }     #   main V-Edit
+      - { at: "01 24 00", size: 33 }     #   sub V-Edit
+      - { at: "00 25 00", size: 46 }     # input 6: pad common
+      - { at: "00 45 00", size: 27 }     #   main instrument
+      - { at: "00 65 00", size: 27 }     #   sub instrument
+      - { at: "01 05 00", size: 33 }     #   main V-Edit
+      - { at: "01 25 00", size: 33 }     #   sub V-Edit
+      - { at: "00 26 00", size: 46 }     # input 7: pad common
+      - { at: "00 46 00", size: 27 }     #   main instrument
+      - { at: "00 66 00", size: 27 }     #   sub instrument
+      - { at: "01 06 00", size: 33 }     #   main V-Edit
+      - { at: "01 26 00", size: 33 }     #   sub V-Edit
+      - { at: "00 27 00", size: 46 }     # input 8: pad common
+      - { at: "00 47 00", size: 27 }     #   main instrument
+      - { at: "00 67 00", size: 27 }     #   sub instrument
+      - { at: "01 07 00", size: 33 }     #   main V-Edit
+      - { at: "01 27 00", size: 33 }     #   sub V-Edit
+      - { at: "00 28 00", size: 46 }     # input 9: pad common
+      - { at: "00 48 00", size: 27 }     #   main instrument
+      - { at: "00 68 00", size: 27 }     #   sub instrument
+      - { at: "01 08 00", size: 33 }     #   main V-Edit
+      - { at: "01 28 00", size: 33 }     #   sub V-Edit
+      - { at: "00 29 00", size: 46 }     # input 10: pad common
+      - { at: "00 49 00", size: 27 }     #   main instrument
+      - { at: "00 69 00", size: 27 }     #   sub instrument
+      - { at: "01 09 00", size: 33 }     #   main V-Edit
+      - { at: "01 29 00", size: 33 }     #   sub V-Edit
+      - { at: "00 2A 00", size: 46 }     # input 11: pad common
+      - { at: "00 4A 00", size: 27 }     #   main instrument
+      - { at: "00 6A 00", size: 27 }     #   sub instrument
+      - { at: "01 0A 00", size: 33 }     #   main V-Edit
+      - { at: "01 2A 00", size: 33 }     #   sub V-Edit
+      - { at: "00 2B 00", size: 46 }     # input 12: pad common
+      - { at: "00 4B 00", size: 27 }     #   main instrument
+      - { at: "00 6B 00", size: 27 }     #   sub instrument
+      - { at: "01 0B 00", size: 33 }     #   main V-Edit
+      - { at: "01 2B 00", size: 33 }     #   sub V-Edit
+      - { at: "00 2C 00", size: 46 }     # input 13: pad common
+      - { at: "00 4C 00", size: 27 }     #   main instrument
+      - { at: "00 6C 00", size: 27 }     #   sub instrument
+      - { at: "01 0C 00", size: 33 }     #   main V-Edit
+      - { at: "01 2C 00", size: 33 }     #   sub V-Edit
+      - { at: "00 2D 00", size: 46 }     # input 14: pad common
+      - { at: "00 4D 00", size: 27 }     #   main instrument
+      - { at: "00 6D 00", size: 27 }     #   sub instrument
+      - { at: "01 0D 00", size: 33 }     #   main V-Edit
+      - { at: "01 2D 00", size: 33 }     #   sub V-Edit
+      - { at: "00 2E 00", size: 46 }     # input 15: pad common
+      - { at: "00 4E 00", size: 27 }     #   main instrument
+      - { at: "00 6E 00", size: 27 }     #   sub instrument
+      - { at: "01 0E 00", size: 33 }     #   main V-Edit
+      - { at: "01 2E 00", size: 33 }     #   sub V-Edit
+      - { at: "00 2F 00", size: 46 }     # input 16: pad common
+      - { at: "00 4F 00", size: 27 }     #   main instrument
+      - { at: "00 6F 00", size: 27 }     #   sub instrument
+      - { at: "01 0F 00", size: 33 }     #   main V-Edit
+      - { at: "01 2F 00", size: 33 }     #   sub V-Edit
+      - { at: "00 30 00", size: 46 }     # input 17: pad common
+      - { at: "00 50 00", size: 27 }     #   main instrument
+      - { at: "00 70 00", size: 27 }     #   sub instrument
+      - { at: "01 10 00", size: 33 }     #   main V-Edit
+      - { at: "01 30 00", size: 33 }     #   sub V-Edit
+      - { at: "00 31 00", size: 46 }     # input 18: pad common
+      - { at: "00 51 00", size: 27 }     #   main instrument
+      - { at: "00 71 00", size: 27 }     #   sub instrument
+      - { at: "01 11 00", size: 33 }     #   main V-Edit
+      - { at: "01 31 00", size: 33 }     #   sub V-Edit
+      - { at: "00 32 00", size: 46 }     # input 19: pad common
+      - { at: "00 52 00", size: 27 }     #   main instrument
+      - { at: "00 72 00", size: 27 }     #   sub instrument
+      - { at: "01 12 00", size: 33 }     #   main V-Edit
+      - { at: "01 32 00", size: 33 }     #   sub V-Edit
+      - { at: "00 33 00", size: 46 }     # input 20: pad common
+      - { at: "00 53 00", size: 27 }     #   main instrument
+      - { at: "00 73 00", size: 27 }     #   sub instrument
+      - { at: "01 13 00", size: 33 }     #   main V-Edit
+      - { at: "01 33 00", size: 33 }     #   sub V-Edit
+      - { at: "00 34 00", size: 46 }     # input 21: pad common
+      - { at: "00 54 00", size: 27 }     #   main instrument
+      - { at: "00 74 00", size: 27 }     #   sub instrument
+      - { at: "01 14 00", size: 33 }     #   main V-Edit
+      - { at: "01 34 00", size: 33 }     #   sub V-Edit
+      - { at: "00 35 00", size: 46 }     # input 22: pad common
+      - { at: "00 55 00", size: 27 }     #   main instrument
+      - { at: "00 75 00", size: 27 }     #   sub instrument
+      - { at: "01 15 00", size: 33 }     #   main V-Edit
+      - { at: "01 35 00", size: 33 }     #   sub V-Edit
+      - { at: "00 36 00", size: 46 }     # input 23: pad common
+      - { at: "00 56 00", size: 27 }     #   main instrument
+      - { at: "00 76 00", size: 27 }     #   sub instrument
+      - { at: "01 16 00", size: 33 }     #   main V-Edit
+      - { at: "01 36 00", size: 33 }     #   sub V-Edit
+      - { at: "00 37 00", size: 46 }     # input 24: pad common
+      - { at: "00 57 00", size: 27 }     #   main instrument
+      - { at: "00 77 00", size: 27 }     #   sub instrument
+      - { at: "01 17 00", size: 33 }     #   main V-Edit
+      - { at: "01 37 00", size: 33 }     #   sub V-Edit
+      - { at: "01 40 00", size: 11, count: 12, stride: "00 01 00" }   # pads 1-12
+      - { at: "01 60 00", size: 86 }    # room
+      - { at: "01 70 00", size: 83 }    # overhead
+  setup_memory:
+    address: 01 00 00 00
+    size: 71
+    request_size: 00 00 03 05
+    blocks:
+      - { at: "00 00 00", size: 58 }   # output
+      - { at: "00 01 00", size: 1 }    # control
+      - { at: "00 02 00", size: 7 }    # click
+      - { at: "00 03 00", size: 5 }    # misc
+  trigger_memory:
+    address: 02 00 00 00
+    size: 550                  # the bank's settings, 12 analog triggers, 12 digital
+    count: 8
+    stride: 00 01 00 00
+    request_size: 00 00 18 1C
+    blocks:
+      - { at: "00 00 00", size: 70 }
+      - { at: "00 01 00", size: 12, count: 12, stride: "00 01 00" }
+      - { at: "00 0D 00", size: 28, count: 12, stride: "00 01 00" }
+  setlist_memory:
+    address: 03 00 00 00
+    size: 88
+    count: 32
+    stride: 00 00 10 00
+    request_size: 00 00 00 58
+
+unions:
+  # An MFX's parameters (bytes 6-133 of its block, 4 nibbles each) by its type (pp. 31-50)
+  mfx:
+    - values: [0]                     # DELAY
+      parameters:
+        - { id: "tempo_sync_l", name: "Tempo Sync L", offset: 0, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "delay_l_time_msec", name: "Delay L Time (msec)", offset: 4, word: nib4, range: [1, 1300] }
+        - { id: "delay_l_time_note", name: "Delay L Time (note)", offset: 8, word: nib4, range: [0, 21] }
+        - { id: "tempo_sync_r", name: "Tempo Sync R", offset: 12, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "delay_r_time_msec", name: "Delay R Time (msec)", offset: 16, word: nib4, range: [1, 1300] }
+        - { id: "delay_r_time_note", name: "Delay R Time (note)", offset: 20, word: nib4, range: [0, 21] }
+        - { id: "phase_left", name: "Phase Left", offset: 24, word: nib4, range: [0, 1], enum: phase_left }
+        - { id: "phase_right", name: "Phase Right", offset: 28, word: nib4, range: [0, 1], enum: phase_left }
+        - { id: "feedback_mode", name: "Feedback Mode", offset: 32, word: nib4, range: [0, 1], enum: feedback_mode }
+        - { id: "feedback", name: "Feedback (%)", offset: 36, word: nib4, range: [0, 98], display: "value * 2 - 98" }
+        - { id: "hf_damp", name: "Hf Damp", offset: 40, word: nib4, range: [0, 17], enum: hf_damp }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 44, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 48, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 56, word: nib4, range: [0, 127] }
+    - values: [1]                     # TAPE ECHO
+      parameters:
+        - { id: "mode", name: "Mode", offset: 0, word: nib4, range: [0, 6], enum: mfx_mode }
+        - { id: "repeat_rate", name: "Repeat Rate", offset: 4, word: nib4, range: [0, 127] }
+        - { id: "intensity", name: "Intensity", offset: 8, word: nib4, range: [0, 127] }
+        - { id: "bass", name: "Bass (dB)", offset: 12, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "treble", name: "Treble (dB)", offset: 16, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "head_s_pan", name: "Head S Pan", offset: 20, word: nib4, range: [0, 127], display: "value - 64" }
+        - { id: "head_m_pan", name: "Head M Pan", offset: 24, word: nib4, range: [0, 127], display: "value - 64" }
+        - { id: "head_l_pan", name: "Head L Pan", offset: 28, word: nib4, range: [0, 127], display: "value - 64" }
+        - { id: "tape_distortion", name: "Tape Distortion", offset: 32, word: nib4, range: [0, 5] }
+        - { id: "w_f_rate", name: "W/F Rate", offset: 36, word: nib4, range: [0, 127] }
+        - { id: "w_f_depth", name: "W/F Depth", offset: 40, word: nib4, range: [0, 127] }
+        - { id: "level", name: "Level", offset: 52, word: nib4, range: [0, 127] }
+    - values: [2]                     # REVERSE DELAY
+      parameters:
+        - { id: "threshold", name: "Threshold", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "tempo_sync_rev", name: "Tempo Sync Rev", offset: 4, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "rev_delay_time_msec", name: "Rev Delay Time (msec)", offset: 8, word: nib4, range: [1, 1300] }
+        - { id: "rev_delay_time_note", name: "Rev Delay Time (note)", offset: 12, word: nib4, range: [0, 21] }
+        - { id: "rev_delay_feedback", name: "Rev Delay Feedback (%)", offset: 16, word: nib4, range: [0, 98], display: "value * 2 - 98" }
+        - { id: "rev_delay_hf_damp", name: "Rev Delay Hf Damp", offset: 20, word: nib4, range: [0, 17], enum: hf_damp }
+        - { id: "rev_delay_pan", name: "Rev Delay Pan", offset: 24, word: nib4, range: [0, 127], display: "value - 64" }
+        - { id: "rev_delay_level", name: "Rev Delay Level", offset: 28, word: nib4, range: [0, 127] }
+        - { id: "tempo_sync_delay1", name: "Tempo Sync Delay1", offset: 32, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "delay1_time_msec", name: "Delay1 Time (msec)", offset: 36, word: nib4, range: [1, 1300] }
+        - { id: "delay1_time_note", name: "Delay1 Time (note)", offset: 40, word: nib4, range: [0, 21] }
+        - { id: "tempo_sync_delay2", name: "Tempo Sync Delay2", offset: 44, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "delay2_time_msec", name: "Delay2 Time (msec)", offset: 48, word: nib4, range: [1, 1300] }
+        - { id: "delay2_time_note", name: "Delay2 Time (note)", offset: 52, word: nib4, range: [0, 21] }
+        - { id: "tempo_sync_delay3", name: "Tempo Sync Delay3", offset: 56, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "delay3_time_msec", name: "Delay3 Time (msec)", offset: 60, word: nib4, range: [1, 1300] }
+        - { id: "delay3_time_note", name: "Delay3 Time (note)", offset: 64, word: nib4, range: [0, 21] }
+        - { id: "delay_3_feedback", name: "Delay 3 Feedback (%)", offset: 68, word: nib4, range: [0, 98], display: "value * 2 - 98" }
+        - { id: "delay_hf_damp", name: "Delay Hf Damp", offset: 72, word: nib4, range: [0, 17], enum: hf_damp }
+        - { id: "delay_1_pan", name: "Delay 1 Pan", offset: 76, word: nib4, range: [0, 127], display: "value - 64" }
+        - { id: "delay_2_pan", name: "Delay 2 Pan", offset: 80, word: nib4, range: [0, 127], display: "value - 64" }
+        - { id: "delay_1_level", name: "Delay 1 Level", offset: 84, word: nib4, range: [0, 127] }
+        - { id: "delay_2_level", name: "Delay 2 Level", offset: 88, word: nib4, range: [0, 127] }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 92, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 96, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 104, word: nib4, range: [0, 127] }
+    - values: [3]                     # 3TAP PAN DELAY
+      parameters:
+        - { id: "tempo_sync_l", name: "Tempo Sync L", offset: 0, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "delay_l_time_msec", name: "Delay L Time (msec)", offset: 4, word: nib4, range: [1, 2600] }
+        - { id: "delay_l_time_note", name: "Delay L Time (note)", offset: 8, word: nib4, range: [0, 21] }
+        - { id: "tempo_sync_r", name: "Tempo Sync R", offset: 12, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "delay_r_time_msec", name: "Delay R Time (msec)", offset: 16, word: nib4, range: [1, 2600] }
+        - { id: "delay_r_time_note", name: "Delay R Time (note)", offset: 20, word: nib4, range: [0, 21] }
+        - { id: "tempo_sync_center", name: "Tempo Sync Center", offset: 24, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "delay_ctr_time_msec", name: "Delay Ctr Time (msec)", offset: 28, word: nib4, range: [1, 2600] }
+        - { id: "delay_ctr_time_note", name: "Delay Ctr Time (note)", offset: 32, word: nib4, range: [0, 21] }
+        - { id: "center_feedback", name: "Center Feedback (%)", offset: 36, word: nib4, range: [0, 98], display: "value * 2 - 98" }
+        - { id: "hf_damp", name: "Hf Damp", offset: 40, word: nib4, range: [0, 17], enum: hf_damp }
+        - { id: "left_level", name: "Left Level", offset: 44, word: nib4, range: [0, 127] }
+        - { id: "right_level", name: "Right Level", offset: 48, word: nib4, range: [0, 127] }
+        - { id: "center_level", name: "Center Level", offset: 52, word: nib4, range: [0, 127] }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 56, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 60, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 68, word: nib4, range: [0, 127] }
+    - values: [4]                     # OD -> DELAY
+      parameters:
+        - { id: "overdrive_drive", name: "Overdrive Drive", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "overdrive_pan", name: "Overdrive Pan", offset: 4, word: nib4, range: [0, 127], display: "value - 64" }
+        - { id: "tempo_sync", name: "Tempo Sync", offset: 8, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "delay_time_msec", name: "Delay Time (msec)", offset: 12, word: nib4, range: [1, 2600] }
+        - { id: "delay_time_note", name: "Delay Time (note)", offset: 16, word: nib4, range: [0, 21] }
+        - { id: "delay_feedback", name: "Delay Feedback (%)", offset: 20, word: nib4, range: [0, 98], display: "value * 2 - 98" }
+        - { id: "delay_hf_damp", name: "Delay Hf Damp", offset: 24, word: nib4, range: [0, 17], enum: hf_damp }
+        - { id: "delay_balance", name: "Delay Balance", offset: 28, word: nib4, range: [0, 100] }
+        - { id: "level", name: "Level", offset: 32, word: nib4, range: [0, 127] }
+    - values: [5]                     # DS -> DELAY
+      parameters:
+        - { id: "distortion_drive", name: "Distortion Drive", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "distortion_pan", name: "Distortion Pan", offset: 4, word: nib4, range: [0, 127], display: "value - 64" }
+        - { id: "tempo_sync", name: "Tempo Sync", offset: 8, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "delay_time_msec", name: "Delay Time (msec)", offset: 12, word: nib4, range: [1, 2600] }
+        - { id: "delay_time_note", name: "Delay Time (note)", offset: 16, word: nib4, range: [0, 21] }
+        - { id: "delay_feedback", name: "Delay Feedback (%)", offset: 20, word: nib4, range: [0, 98], display: "value * 2 - 98" }
+        - { id: "delay_hf_damp", name: "Delay Hf Damp", offset: 24, word: nib4, range: [0, 17], enum: hf_damp }
+        - { id: "delay_balance", name: "Delay Balance", offset: 28, word: nib4, range: [0, 100] }
+        - { id: "level", name: "Level", offset: 32, word: nib4, range: [0, 127] }
+    - values: [6]                     # CHORUS
+      parameters:
+        - { id: "filter_type", name: "Filter Type", offset: 0, word: nib4, range: [0, 2], enum: filter_type }
+        - { id: "cutoff_freq", name: "Cutoff Freq", offset: 4, word: nib4, range: [0, 16], enum: cutoff_freq }
+        - { id: "pre_delay", name: "Pre Delay (msec)", offset: 8, word: nib4, range: [0, 125], display: "value * 0.8" }
+        - { id: "tempo_sync", name: "Tempo Sync", offset: 12, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "rate_hz", name: "Rate (Hz)", offset: 16, word: nib4, range: [1, 200], display: "value * 0.05" }
+        - { id: "rate_note", name: "Rate (note)", offset: 20, word: nib4, range: [0, 21] }
+        - { id: "depth", name: "Depth", offset: 24, word: nib4, range: [0, 127] }
+        - { id: "phase", name: "Phase (deg)", offset: 28, word: nib4, range: [0, 90], display: "value * 2" }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 32, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 36, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 44, word: nib4, range: [0, 127] }
+    - values: [7]                     # SPACE-D
+      parameters:
+        - { id: "pre_delay", name: "Pre Delay (msec)", offset: 0, word: nib4, range: [0, 125], display: "value * 0.8" }
+        - { id: "tempo_sync", name: "Tempo Sync", offset: 4, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "rate_hz", name: "Rate (Hz)", offset: 8, word: nib4, range: [1, 200], display: "value * 0.05" }
+        - { id: "rate_note", name: "Rate (note)", offset: 12, word: nib4, range: [0, 21] }
+        - { id: "depth", name: "Depth", offset: 16, word: nib4, range: [0, 127] }
+        - { id: "phase", name: "Phase (deg)", offset: 20, word: nib4, range: [0, 90], display: "value * 2" }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 24, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 28, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 36, word: nib4, range: [0, 127] }
+    - values: [8]                     # OD -> CHORUS
+      parameters:
+        - { id: "overdrive_drive", name: "Overdrive Drive", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "overdrive_pan", name: "Overdrive Pan", offset: 4, word: nib4, range: [0, 127], display: "value - 64" }
+        - { id: "pre_delay", name: "Pre Delay (msec)", offset: 8, word: nib4, range: [0, 125], display: "value * 0.8" }
+        - { id: "tempo_sync", name: "Tempo Sync", offset: 12, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "rate_hz", name: "Rate (Hz)", offset: 16, word: nib4, range: [1, 200], display: "value * 0.05" }
+        - { id: "rate_note", name: "Rate (note)", offset: 20, word: nib4, range: [0, 21] }
+        - { id: "chorus_depth", name: "Chorus Depth", offset: 24, word: nib4, range: [0, 127] }
+        - { id: "chorus_balance", name: "Chorus Balance", offset: 28, word: nib4, range: [0, 100] }
+        - { id: "level", name: "Level", offset: 32, word: nib4, range: [0, 127] }
+    - values: [9]                     # DS -> CHORUS
+      parameters:
+        - { id: "distortion_drive", name: "Distortion Drive", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "distortion_pan", name: "Distortion Pan", offset: 4, word: nib4, range: [0, 127], display: "value - 64" }
+        - { id: "pre_delay", name: "Pre Delay (msec)", offset: 8, word: nib4, range: [0, 125], display: "value * 0.8" }
+        - { id: "tempo_sync", name: "Tempo Sync", offset: 12, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "rate_hz", name: "Rate (Hz)", offset: 16, word: nib4, range: [1, 200], display: "value * 0.05" }
+        - { id: "rate_note", name: "Rate (note)", offset: 20, word: nib4, range: [0, 21] }
+        - { id: "chorus_depth", name: "Chorus Depth", offset: 24, word: nib4, range: [0, 127] }
+        - { id: "chorus_balance", name: "Chorus Balance", offset: 28, word: nib4, range: [0, 100] }
+        - { id: "level", name: "Level", offset: 32, word: nib4, range: [0, 127] }
+    - values: [10]                     # PHASER A
+      parameters:
+        - { id: "mode", name: "Mode", offset: 0, word: nib4, range: [0, 2], enum: mfx_mode2 }
+        - { id: "manual", name: "Manual", offset: 4, word: nib4, range: [0, 127] }
+        - { id: "tempo_sync", name: "Tempo Sync", offset: 8, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "rate_hz", name: "Rate (Hz)", offset: 12, word: nib4, range: [1, 200], display: "value * 0.05" }
+        - { id: "rate_note", name: "Rate (note)", offset: 16, word: nib4, range: [0, 21] }
+        - { id: "depth", name: "Depth", offset: 20, word: nib4, range: [0, 127] }
+        - { id: "polarity", name: "Polarity", offset: 24, word: nib4, range: [0, 1], enum: mfx_polarity }
+        - { id: "resonance", name: "Resonance", offset: 28, word: nib4, range: [0, 127] }
+        - { id: "cross_feedback", name: "Cross Feedback (%)", offset: 32, word: nib4, range: [0, 98], display: "value * 2 - 98" }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 40, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 44, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 48, word: nib4, range: [0, 127] }
+    - values: [11]                     # PHASER B
+      parameters:
+        - { id: "speed", name: "Speed", offset: 0, word: nib4, range: [0, 100] }
+        - { id: "depth", name: "Depth", offset: 4, word: nib4, range: [0, 127] }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 8, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 12, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 16, word: nib4, range: [0, 127] }
+    - values: [12]                     # STEP PHASER
+      parameters:
+        - { id: "mode", name: "Mode", offset: 0, word: nib4, range: [0, 2], enum: mfx_mode2 }
+        - { id: "manual", name: "Manual", offset: 4, word: nib4, range: [0, 127] }
+        - { id: "tempo_sync_rate", name: "Tempo Sync(Rate)", offset: 8, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "rate_hz", name: "Rate (Hz)", offset: 12, word: nib4, range: [1, 200], display: "value * 0.05" }
+        - { id: "rate_note", name: "Rate (note)", offset: 16, word: nib4, range: [0, 21] }
+        - { id: "depth", name: "Depth", offset: 20, word: nib4, range: [0, 127] }
+        - { id: "polarity", name: "Polarity", offset: 24, word: nib4, range: [0, 1], enum: mfx_polarity }
+        - { id: "resonance", name: "Resonance", offset: 28, word: nib4, range: [0, 127] }
+        - { id: "cross_feedback", name: "Cross Feedback (%)", offset: 32, word: nib4, range: [0, 98], display: "value * 2 - 98" }
+        - { id: "tempo_sync_step_rate", name: "Tempo Sync(Step Rate)", offset: 36, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "step_rate_hz", name: "Step Rate (Hz)", offset: 40, word: nib4, range: [1, 200], display: "value * 0.10" }
+        - { id: "step_rate_note", name: "Step Rate (note)", offset: 44, word: nib4, range: [0, 21] }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 52, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 56, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 60, word: nib4, range: [0, 127] }
+    - values: [13]                     # FLANGER
+      parameters:
+        - { id: "filter_type", name: "Filter Type", offset: 0, word: nib4, range: [0, 2], enum: filter_type }
+        - { id: "cutoff_freq", name: "Cutoff Freq", offset: 4, word: nib4, range: [0, 16], enum: cutoff_freq }
+        - { id: "pre_delay", name: "Pre Delay (msec)", offset: 8, word: nib4, range: [0, 125], display: "value * 0.8" }
+        - { id: "tempo_sync", name: "Tempo Sync", offset: 12, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "rate_hz", name: "Rate (Hz)", offset: 16, word: nib4, range: [1, 200], display: "value * 0.05" }
+        - { id: "rate_note", name: "Rate (note)", offset: 20, word: nib4, range: [0, 21] }
+        - { id: "depth", name: "Depth", offset: 24, word: nib4, range: [0, 127] }
+        - { id: "phase", name: "Phase (deg)", offset: 28, word: nib4, range: [0, 90], display: "value * 2" }
+        - { id: "feedback", name: "Feedback (%)", offset: 32, word: nib4, range: [0, 98], display: "value * 2 - 98" }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 36, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 40, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 48, word: nib4, range: [0, 127] }
+    - values: [14]                     # REVERB
+      parameters:
+        - { id: "type", name: "Type", offset: 0, word: nib4, range: [0, 5], enum: mfx_type2 }
+        - { id: "pre_delay", name: "Pre Delay (msec)", offset: 4, word: nib4, range: [0, 125], display: "value * 0.8" }
+        - { id: "time", name: "Time", offset: 8, word: nib4, range: [0, 127] }
+        - { id: "hf_damp", name: "Hf Damp", offset: 12, word: nib4, range: [0, 17], enum: hf_damp }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 16, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 20, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 28, word: nib4, range: [0, 127] }
+    - values: [15]                     # LONG REVERB
+      parameters:
+        - { id: "depth", name: "Depth", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "time", name: "Time", offset: 4, word: nib4, range: [0, 127] }
+        - { id: "pre_lpf", name: "Pre Lpf", offset: 8, word: nib4, range: [1, 32], enum: pre_lpf }
+        - { id: "pre_hpf", name: "Pre Hpf", offset: 12, word: nib4, range: [0, 31], enum: pre_hpf }
+        - { id: "peaking_freq", name: "Peaking Freq", offset: 16, word: nib4, range: [0, 16], enum: cutoff_freq }
+        - { id: "peaking_gain", name: "Peaking Gain (dB)", offset: 20, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "peaking_q", name: "Peaking Q", offset: 24, word: nib4, range: [0, 4], enum: low_q }
+        - { id: "hf_damp", name: "Hf Damp", offset: 28, word: nib4, range: [1, 32], enum: pre_lpf }
+        - { id: "lf_damp", name: "Lf Damp", offset: 32, word: nib4, range: [0, 31], enum: pre_hpf }
+        - { id: "character", name: "Character", offset: 36, word: nib4, range: [0, 5], display: "1 + value" }
+        - { id: "eq_low_freq", name: "EQ Low Freq", offset: 40, word: nib4, range: [0, 1], enum: eq_low_freq }
+        - { id: "eq_low_gain", name: "EQ Low Gain (dB)", offset: 44, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "eq_high_freq", name: "EQ High Freq", offset: 48, word: nib4, range: [0, 2], enum: eq_high_freq }
+        - { id: "eq_high_gain", name: "EQ High Gain (dB)", offset: 52, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 56, word: nib4, range: [0, 127] }
+    - values: [16]                     # SUPER FILTER
+      parameters:
+        - { id: "filter_type", name: "Filter Type", offset: 0, word: nib4, range: [0, 3], enum: filter_type2 }
+        - { id: "filter_slope", name: "Filter Slope", offset: 4, word: nib4, range: [0, 2], enum: filter_slope }
+        - { id: "filter_cutoff", name: "Filter Cutoff", offset: 8, word: nib4, range: [0, 127] }
+        - { id: "filter_resonance", name: "Filter Resonance", offset: 12, word: nib4, range: [0, 127] }
+        - { id: "filter_gain", name: "Filter Gain (dB)", offset: 16, word: nib4, range: [0, 12] }
+        - { id: "modulation_sw", name: "Modulation Sw", offset: 20, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "modulation_wave", name: "Modulation Wave", offset: 24, word: nib4, range: [0, 4], enum: modulation_wave }
+        - { id: "tempo_sync", name: "Tempo Sync", offset: 28, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "rate_hz", name: "Rate (Hz)", offset: 32, word: nib4, range: [1, 200], display: "value * 0.05" }
+        - { id: "rate_note", name: "Rate (note)", offset: 36, word: nib4, range: [0, 21] }
+        - { id: "depth", name: "Depth", offset: 40, word: nib4, range: [0, 127] }
+        - { id: "attack", name: "Attack", offset: 44, word: nib4, range: [0, 127] }
+        - { id: "level", name: "Level", offset: 48, word: nib4, range: [0, 127] }
+    - values: [17]                     # FILTER+DRIVE
+      parameters:
+        - { id: "cutoff", name: "Cutoff", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "resonance", name: "Resonance", offset: 4, word: nib4, range: [0, 127] }
+        - { id: "drive", name: "Drive", offset: 8, word: nib4, range: [0, 127] }
+        - { id: "level", name: "Level", offset: 12, word: nib4, range: [0, 127] }
+    - values: [18]                     # AUTO WAH
+      parameters:
+        - { id: "filter_type", name: "Filter Type", offset: 0, word: nib4, range: [0, 1], enum: filter_type3 }
+        - { id: "manual", name: "Manual", offset: 4, word: nib4, range: [0, 127] }
+        - { id: "peak", name: "Peak", offset: 8, word: nib4, range: [0, 127] }
+        - { id: "sens", name: "Sens", offset: 12, word: nib4, range: [0, 127] }
+        - { id: "polarity", name: "Polarity", offset: 16, word: nib4, range: [0, 1], enum: mfx_polarity2 }
+        - { id: "tempo_sync", name: "Tempo Sync", offset: 20, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "rate_hz", name: "Rate (Hz)", offset: 24, word: nib4, range: [1, 200], display: "value * 0.05" }
+        - { id: "rate_note", name: "Rate (note)", offset: 28, word: nib4, range: [0, 21] }
+        - { id: "depth", name: "Depth", offset: 32, word: nib4, range: [0, 127] }
+        - { id: "phase", name: "Phase (deg)", offset: 36, word: nib4, range: [0, 90], display: "value * 2" }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 40, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 44, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 48, word: nib4, range: [0, 127] }
+    - values: [19]                     # OD/DS -> TWAH
+      parameters:
+        - { id: "drive_switch", name: "Drive Switch", offset: 0, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "drive_type", name: "Drive Type", offset: 4, word: nib4, range: [0, 1], enum: drive_type }
+        - { id: "drive", name: "Drive", offset: 8, word: nib4, range: [0, 127] }
+        - { id: "tone", name: "Tone", offset: 12, word: nib4, range: [0, 127] }
+        - { id: "amp_switch", name: "Amp Switch", offset: 16, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "amp_type", name: "Amp Type", offset: 20, word: nib4, range: [0, 3], enum: amp_type }
+        - { id: "touch_wah_switch", name: "Touch Wah Switch", offset: 24, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "touch_wah_mode", name: "Touch Wah Mode", offset: 28, word: nib4, range: [0, 1], enum: filter_type3 }
+        - { id: "touch_wah_polarity", name: "Touch Wah Polarity", offset: 32, word: nib4, range: [0, 1], enum: touch_wah_polarity }
+        - { id: "touch_wah_sens", name: "Touch Wah Sens", offset: 36, word: nib4, range: [0, 127] }
+        - { id: "touch_wah_manual", name: "Touch Wah Manual", offset: 40, word: nib4, range: [0, 127] }
+        - { id: "touch_wah_peak", name: "Touch Wah Peak", offset: 44, word: nib4, range: [0, 127] }
+        - { id: "touch_wah_balance", name: "Touch Wah Balance", offset: 48, word: nib4, range: [0, 100] }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 52, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 56, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 60, word: nib4, range: [0, 127] }
+    - values: [20]                     # LOFI COMPRESS
+      parameters:
+        - { id: "pre_filter_type", name: "Pre Filter Type", offset: 0, word: nib4, range: [0, 5], enum: pre_filter_type }
+        - { id: "lofi_type", name: "LoFi Type", offset: 4, word: nib4, range: [0, 8], enum: lofi_type }
+        - { id: "post_filter_type", name: "Post Filter Type", offset: 8, word: nib4, range: [0, 2], enum: filter_type }
+        - { id: "post_filter_cutoff", name: "Post Filter Cutoff", offset: 12, word: nib4, range: [0, 16], enum: cutoff_freq }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 16, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 20, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 28, word: nib4, range: [0, 127] }
+    - values: [21]                     # DISTORTION
+      parameters:
+        - { id: "drive", name: "Drive", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "tone", name: "Tone", offset: 4, word: nib4, range: [0, 127] }
+        - { id: "amp_sw", name: "Amp Sw", offset: 8, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "amp_type", name: "Amp Type", offset: 12, word: nib4, range: [0, 3], enum: amp_type }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 16, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 20, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "pan", name: "Pan", offset: 24, word: nib4, range: [0, 127], display: "value - 64" }
+        - { id: "level", name: "Level", offset: 28, word: nib4, range: [0, 127] }
+    - values: [22]                     # OVERDRIVE
+      parameters:
+        - { id: "drive", name: "Drive", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "tone", name: "Tone", offset: 4, word: nib4, range: [0, 127] }
+        - { id: "amp_sw", name: "Amp Sw", offset: 8, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "amp_type", name: "Amp Type", offset: 12, word: nib4, range: [0, 3], enum: amp_type }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 16, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 20, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "pan", name: "Pan", offset: 24, word: nib4, range: [0, 127], display: "value - 64" }
+        - { id: "level", name: "Level", offset: 28, word: nib4, range: [0, 127] }
+    - values: [23]                     # SATURATOR
+      parameters:
+        - { id: "saturator_gain", name: "Saturator Gain", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "saturator_drive", name: "Saturator Drive", offset: 4, word: nib4, range: [0, 127] }
+        - { id: "saturator_level", name: "Saturator Level", offset: 8, word: nib4, range: [0, 127] }
+        - { id: "comp_depth", name: "Comp Depth", offset: 12, word: nib4, range: [0, 127] }
+        - { id: "comp_level", name: "Comp Level", offset: 16, word: nib4, range: [0, 127] }
+        - { id: "hi_gain", name: "Hi Gain (dB)", offset: 20, word: nib4, range: [3, 21], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 24, word: nib4, range: [0, 127] }
+    - values: [24]                     # T-SCREAM
+      parameters:
+        - { id: "distortion", name: "Distortion", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "tone", name: "Tone", offset: 4, word: nib4, range: [0, 127] }
+        - { id: "level", name: "Level", offset: 8, word: nib4, range: [0, 127] }
+    - values: [25]                     # BIT CRUSHER
+      parameters:
+        - { id: "sample_rate", name: "Sample Rate", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "bit_down", name: "Bit Down", offset: 4, word: nib4, range: [0, 18] }
+        - { id: "filter", name: "Filter", offset: 8, word: nib4, range: [0, 127] }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 12, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 16, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 20, word: nib4, range: [0, 127] }
+    - values: [26]                     # ISOLATOR
+      parameters:
+        - { id: "boost_cut_low", name: "Boost/Cut Low (dB)", offset: 0, word: nib4, range: [0, 64], display: "value - 60" }
+        - { id: "boost_cut_mid", name: "Boost/Cut Mid (dB)", offset: 4, word: nib4, range: [0, 64], display: "value - 60" }
+        - { id: "boost_cut_high", name: "Boost/Cut High (dB)", offset: 8, word: nib4, range: [0, 64], display: "value - 60" }
+        - { id: "anti_phase_low_sw", name: "Anti Phase Low Sw", offset: 12, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "anti_phase_low_level", name: "Anti Phase Low Level", offset: 16, word: nib4, range: [0, 127] }
+        - { id: "anti_phase_mid_sw", name: "Anti Phase Mid Sw", offset: 20, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "anti_phase_mid_level", name: "Anti Phase Mid Level", offset: 24, word: nib4, range: [0, 127] }
+        - { id: "low_boost_sw", name: "Low Boost Sw", offset: 28, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "low_boost_level", name: "Low Boost Level", offset: 32, word: nib4, range: [0, 127] }
+        - { id: "level", name: "Level", offset: 36, word: nib4, range: [0, 127] }
+    - values: [27]                     # RING MODULATOR
+      parameters:
+        - { id: "frequency", name: "Frequency", offset: 0, word: nib4, range: [0, 127] }
+        - { id: "sens", name: "Sens", offset: 4, word: nib4, range: [0, 127] }
+        - { id: "polarity", name: "Polarity", offset: 8, word: nib4, range: [0, 1], enum: mfx_polarity2 }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 12, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 16, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 24, word: nib4, range: [0, 127] }
+    - values: [28]                     # PITCH SHIFTER
+      parameters:
+        - { id: "coarse", name: "Coarse (semi)", offset: 0, word: nib4, range: [0, 36], display: "value - 24" }
+        - { id: "fine", name: "Fine (cent)", offset: 4, word: nib4, range: [0, 100], display: "value * 2 - 100" }
+        - { id: "tempo_sync", name: "Tempo Sync", offset: 8, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "delay_time_msec", name: "Delay Time (msec)", offset: 12, word: nib4, range: [1, 1300] }
+        - { id: "delay_time_note", name: "Delay Time (note)", offset: 16, word: nib4, range: [0, 21] }
+        - { id: "feedback", name: "Feedback (%)", offset: 20, word: nib4, range: [0, 98], display: "value * 2 - 98" }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 24, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 28, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 36, word: nib4, range: [0, 127] }
+    - values: [29]                     # AUTO PAN
+      parameters:
+        - { id: "mod_wave", name: "Mod Wave", offset: 0, word: nib4, range: [0, 5], enum: mod_wave }
+        - { id: "tempo_sync", name: "Tempo Sync", offset: 4, word: nib4, range: [0, 1], enum: off_on }
+        - { id: "rate_hz", name: "Rate (Hz)", offset: 8, word: nib4, range: [1, 200], display: "value * 0.05" }
+        - { id: "rate_note", name: "Rate (note)", offset: 12, word: nib4, range: [0, 21] }
+        - { id: "depth", name: "Depth", offset: 16, word: nib4, range: [0, 127] }
+        - { id: "low_gain", name: "Low Gain (dB)", offset: 20, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "high_gain", name: "High Gain (dB)", offset: 24, word: nib4, range: [0, 30], display: "value - 15" }
+        - { id: "level", name: "Level", offset: 28, word: nib4, range: [0, 127] }
+  # The room's settings (bytes 6-85 of its block) by its type (p. 29)
+  room:
+    - values: [0]                     # Room
+      parameters:
+        - { id: "room_type", name: "Room Type", offset: 0, word: nib4, range: [0, 19], enum: room_type2 }
+        - { id: "distance", name: "Distance", offset: 4, word: nib4, range: [0, 6] }
+        - { id: "time", name: "Time", offset: 8, word: nib4, signed: true, range: [-64, 0] }
+    - values: [1]                     # Reverb
+      parameters:
+        - { id: "reverb_type", name: "Reverb Type", offset: 0, word: nib4, range: [0, 4], enum: reverb_type }
+        - { id: "pre_delay", name: "Pre Delay (msec)", offset: 4, word: nib4, range: [0, 100] }
+        - { id: "time", name: "Time (sec)", offset: 8, word: nib4, range: [1, 100], display: "value * 0.1" }
+        - { id: "density", name: "Density", offset: 12, word: nib4, range: [0, 127] }
+        - { id: "diffusion", name: "Diffusion", offset: 16, word: nib4, range: [0, 127] }
+        - { id: "lf_damp", name: "Lf Damp", offset: 20, word: nib4, range: [0, 100] }
+        - { id: "hf_damp", name: "Hf Damp", offset: 24, word: nib4, range: [0, 100] }
+        - { id: "spread", name: "Spread", offset: 28, word: nib4, range: [0, 127] }
+        - { id: "tone", name: "Tone", offset: 32, word: nib4, range: [0, 127] }
+  # A main or sub instrument's V-Edit (its 33-byte block, 2 nibbles a setting) by the instrument's
+  # group: the map's *6 (pp. 51-54), the groups from the Data List's instrument list (pp. 51-56)
+  vedit:
+    - values: [[1, 25]]   # KICK
+      parameters:
+        - { id: "shell_depth", name: "Shell Depth", offset: 1, word: nib2, range: [0, 58], display: "1.0 + value * 0.5" }
+        - { id: "head_type", name: "Head Type", offset: 3, word: nib2, range: [0, 2], enum: vedit_head_type }
+        - { id: "tuning", name: "Tuning", offset: 5, word: nib2, signed: true, range: [-100, 100] }
+        - { id: "muffling", name: "Muffling", offset: 7, word: nib2, range: [0, 9], enum: vedit_muffling }
+        - { id: "beater_type", name: "Beater Type", offset: 9, word: nib2, range: [0, 4], enum: vedit_beater_type }
+        - { id: "snare_buzz", name: "Snare Buzz", offset: 11, word: nib2, range: [0, 8], enum: mute_group_send }
+        - { id: "low_level", name: "Low Level", offset: 13, word: nib2, range: [0, 10], enum: vedit_low_level }
+        - { id: "low_decay", name: "Low Decay", offset: 15, word: nib2, range: [0, 4], enum: vedit_low_decay }
+        - { id: "kit_resonance", name: "Kit Resonance", offset: 17, word: nib2, range: [0, 8], enum: mute_group_send }
+    - values: [[100, 127]]   # SNARE
+      parameters:
+        - { id: "shell_depth", name: "Shell Depth", offset: 1, word: nib2, range: [0, 58], display: "1.0 + value * 0.5" }
+        - { id: "head_type", name: "Head Type", offset: 3, word: nib2, range: [0, 2], enum: vedit_head_type }
+        - { id: "tuning", name: "Tuning", offset: 5, word: nib2, signed: true, range: [-100, 100] }
+        - { id: "muffling", name: "Muffling", offset: 7, word: nib2, range: [0, 9], enum: vedit_muffling2 }
+        - { id: "overtone", name: "Overtone", offset: 9, word: nib2, signed: true, range: [-5, 5] }
+        - { id: "strainer_adjust", name: "Strainer Adjust", offset: 11, word: nib2, range: [0, 8], enum: vedit_strainer_adjust }
+        - { id: "wire_level", name: "Wire Level", offset: 13, word: nib2, range: [1, 10], enum: vedit_wire_level }
+    - values: [[128, 138]]   # CROSS STICK
+      parameters:
+        - { id: "tuning", name: "Tuning", offset: 5, word: nib2, signed: true, range: [-100, 100] }
+        - { id: "muffling", name: "Muffling", offset: 7, word: nib2, range: [0, 9], enum: vedit_muffling2 }
+        - { id: "strainer_adjust", name: "Strainer Adjust", offset: 11, word: nib2, range: [0, 8], enum: vedit_strainer_adjust }
+        - { id: "wire_level", name: "Wire Level", offset: 13, word: nib2, range: [1, 10], enum: vedit_wire_level }
+    - values: [[208, 270]]   # TOM
+      parameters:
+        - { id: "shell_depth", name: "Shell Depth", offset: 1, word: nib2, range: [0, 58], display: "1.0 + value * 0.5" }
+        - { id: "head_type", name: "Head Type", offset: 3, word: nib2, range: [0, 2], enum: vedit_head_type }
+        - { id: "tuning", name: "Tuning", offset: 5, word: nib2, signed: true, range: [-100, 100] }
+        - { id: "muffling", name: "Muffling", offset: 7, word: nib2, range: [0, 9], enum: vedit_muffling3 }
+        - { id: "snare_buzz", name: "Snare Buzz", offset: 9, word: nib2, range: [0, 8], enum: mute_group_send }
+    - values: [[319, 345]]   # HI-HAT, HI-HAT PROC, HI-HAT ELEC
+      parameters:
+        - { id: "size", name: "Size", offset: 1, word: nib2, range: [0, 78], display: "1.0 + value * 0.5" }
+        - { id: "fixed", name: "Fixed", offset: 3, word: nib2, range: [0, 4], enum: vedit_fixed }
+        - { id: "thickness", name: "Thickness", offset: 5, word: nib2, signed: true, range: [-5, 5], enum: vedit_thickness }
+    - values: [[367, 410]]   # CRASH, CHINA, SPLASH, STACKED CYMBAL
+      parameters:
+        - { id: "size", name: "Size", offset: 1, word: nib2, range: [0, 78], display: "1.0 + value * 0.5" }
+        - { id: "thickness", name: "Thickness", offset: 3, word: nib2, signed: true, range: [-5, 5], enum: vedit_thickness }
+        - { id: "muffling", name: "Muffling", offset: 5, word: nib2, range: [0, 19], enum: vedit_muffling4 }
+        - { id: "sizzle_type", name: "Sizzle Type", offset: 7, word: nib2, range: [0, 3], enum: vedit_sizzle_type }
+        - { id: "sizzle_amount", name: "Sizzle Amount", offset: 9, word: nib2, signed: true, range: [-3, 3] }
+    - values: [[346, 366]]   # RIDE
+      parameters:
+        - { id: "size", name: "Size", offset: 1, word: nib2, range: [0, 78], display: "1.0 + value * 0.5" }
+        - { id: "thickness", name: "Thickness", offset: 3, word: nib2, signed: true, range: [-5, 5], enum: vedit_thickness }
+        - { id: "muffling", name: "Muffling", offset: 5, word: nib2, range: [0, 19], enum: vedit_muffling4 }
+        - { id: "sizzle_type", name: "Sizzle Type", offset: 7, word: nib2, range: [0, 3], enum: vedit_sizzle_type }
+        - { id: "sizzle_amount", name: "Sizzle Amount", offset: 9, word: nib2, signed: true, range: [-3, 3] }
+        - { id: "ping_color", name: "Ping Color", offset: 11, word: nib2, range: [0, 4], enum: vedit_ping_color }
+        - { id: "ping_level", name: "Ping Level", offset: 13, word: nib2, range: [1, 10], enum: vedit_wire_level }
+    - values: [[725, 726]]   # SNARE BRUSH
+      parameters:
+        - { id: "shell_depth", name: "Shell Depth", offset: 1, word: nib2, range: [0, 58], display: "1.0 + value * 0.5" }
+        - { id: "head_type", name: "Head Type", offset: 3, word: nib2, range: [0, 2], enum: vedit_head_type }
+        - { id: "tuning", name: "Tuning", offset: 5, word: nib2, signed: true, range: [-100, 100] }
+        - { id: "muffling", name: "Muffling", offset: 7, word: nib2, range: [0, 9], enum: vedit_muffling2 }
+    - values: [[727, 728]]   # TOM BRUSH
+      parameters:
+        - { id: "shell_depth", name: "Shell Depth", offset: 1, word: nib2, range: [0, 58], display: "1.0 + value * 0.5" }
+        - { id: "head_type", name: "Head Type", offset: 3, word: nib2, range: [0, 2], enum: vedit_head_type }
+        - { id: "tuning", name: "Tuning", offset: 5, word: nib2, signed: true, range: [-100, 100] }
+        - { id: "muffling", name: "Muffling", offset: 7, word: nib2, range: [0, 9], enum: vedit_muffling3 }
+        - { id: "snare_buzz", name: "Snare Buzz", offset: 9, word: nib2, range: [0, 8], enum: mute_group_send }
+    - values: [0, [26, 99], [139, 207], [271, 318], [411, 724]]   # BELL/CHIME/GONG, BLOCK/COWBELL, CLAP, CYMBAL ELEC, CYMBAL OTHERS, CYMBAL PROC, ELEMENTS, KICK ELEC, KICK PROC, OFF, PERCUSSION, PERCUSSION ELEC, SNARE ELEC, SNARE PROC, SOUND FX, TOM ELEC, TOM PROC
+      parameters:
+        - { id: "pitch", name: "Pitch", offset: 1, word: nib2, signed: true, range: [-100, 100] }
+        - { id: "decay", name: "Decay", offset: 3, word: nib2, range: [1, 100] }
+
+patches:
+  kit:
+    label: Kit
+    size: 4945
+    # Like the TD-10, kits are edited in memory: an instance owns one of the 100 kits.
+    edit_slot: chosen
+    area: kit_memory
+    name: { offset: 0, length: 12, charset: ascii, param: "04 00 00 00" }
+    param_message: data_set
+    param_stride: "00 02 00 00"   # kit n's parameters at 04 00 00 00 + (n - 1) x 00 02 00 00
+    parameters:
+      - { id: "sub_name", name: "Kit Sub Name", offset: 12, length: 16, raw: true }
+      - { id: "volume", name: "Volume", offset: 28, word: nib4, signed: true, range: [-601, 60], param: "04 00 00 1C", display: "td27_db(value)", group: "Kit" }
+      - { id: "pedal_hh_volume", name: "Pedal HH Volume", offset: 32, word: nib4, signed: true, range: [-601, 60], param: "04 00 00 20", display: "td27_db(value)", group: "Kit" }
+      - { id: "xstick_switch", name: "Xstick Switch", offset: 36, range: [0, 1], param: "04 00 00 24", enum: off_on, group: "Kit" }
+      - { id: "xstick_inst_number", name: "Xstick Inst Number", offset: 37, range: [0, 15], param: "04 00 00 25", display: "1 + value", group: "Kit" }
+      - { id: "xstick_inst_volume", name: "Xstick Inst Volume", offset: 38, word: nib4, signed: true, range: [-601, 60], param: "04 00 00 26", display: "td27_db(value)", group: "Kit" }
+      - { id: "brush_switch", name: "Brush Switch", offset: 42, range: [0, 1], param: "04 00 00 2A", enum: off_on, group: "Kit" }
+      - { id: "color", name: "Color", offset: 43, range: [0, 9], param: "04 00 00 2B", display: "1 + value", group: "Kit" }
+      - { id: "overhead_template", name: "Overhead Template", offset: 44, range: [0, 13], param: "04 00 00 2C", enum: overhead_template, group: "Kit" }
+      - { id: "kit_tempo_sw", name: "Kit Tempo Sw", offset: 45, range: [0, 1], param: "04 00 00 2D", enum: off_on, group: "Kit" }
+      - { id: "kit_tempo", name: "Kit Tempo", offset: 46, word: nib4, range: [20, 260], param: "04 00 00 2E", group: "Kit" }
+      - { id: "hh_open_close_balance", name: "HH Open/Close Balance", offset: 50, word: nib2, signed: true, range: [-5, 5], param: "04 00 00 32", group: "Kit" }
+      - section: Kit MIDI
+        parameters:
+          - { id: "midi.note_kick", name: "Kick Note", offset: 52, word: nib4, range: [0, 128], param: "04 00 01 00", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_snare_head", name: "Snare (Head) Note", offset: 56, word: nib4, range: [0, 128], param: "04 00 01 04", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_snare_rim", name: "Snare (Rim) Note", offset: 60, word: nib4, range: [0, 128], param: "04 00 01 08", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_snare_brush", name: "Snare (Brush) Note", offset: 64, word: nib4, range: [0, 128], param: "04 00 01 0C", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_snare_xstick", name: "Snare (Xstick) Note", offset: 68, word: nib4, range: [0, 128], param: "04 00 01 10", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_tom1_head", name: "Tom 1 (Head) Note", offset: 72, word: nib4, range: [0, 128], param: "04 00 01 14", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_tom1_rim", name: "Tom 1 (Rim) Note", offset: 76, word: nib4, range: [0, 128], param: "04 00 01 18", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_tom2_head", name: "Tom 2 (Head) Note", offset: 80, word: nib4, range: [0, 128], param: "04 00 01 1C", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_tom2_rim", name: "Tom 2 (Rim) Note", offset: 84, word: nib4, range: [0, 128], param: "04 00 01 20", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_tom3_head", name: "Tom 3 (Head) Note", offset: 88, word: nib4, range: [0, 128], param: "04 00 01 24", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_tom3_rim", name: "Tom 3 (Rim) Note", offset: 92, word: nib4, range: [0, 128], param: "04 00 01 28", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_hi_hat_open_bow", name: "Hi-Hat Open (Bow) Note", offset: 96, word: nib4, range: [0, 128], param: "04 00 01 2C", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_hi_hat_open_edge", name: "Hi-Hat Open (Edge) Note", offset: 100, word: nib4, range: [0, 128], param: "04 00 01 30", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_hi_hat_close_bow", name: "Hi-Hat Close (Bow) Note", offset: 104, word: nib4, range: [0, 128], param: "04 00 01 34", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_hi_hat_close_edge", name: "Hi-Hat Close (Edge) Note", offset: 108, word: nib4, range: [0, 128], param: "04 00 01 38", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_hi_hat_pedal", name: "Hi-Hat Pedal Note", offset: 112, word: nib4, range: [0, 128], param: "04 00 01 3C", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_crash1_bow", name: "Crash 1 (Bow) Note", offset: 116, word: nib4, range: [0, 128], param: "04 00 01 40", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_crash1_edge", name: "Crash 1 (Edge) Note", offset: 120, word: nib4, range: [0, 128], param: "04 00 01 44", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_crash2_bow", name: "Crash 2 (Bow) Note", offset: 124, word: nib4, range: [0, 128], param: "04 00 01 48", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_crash2_edge", name: "Crash 2 (Edge) Note", offset: 128, word: nib4, range: [0, 128], param: "04 00 01 4C", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_ride_bow", name: "Ride (Bow) Note", offset: 132, word: nib4, range: [0, 128], param: "04 00 01 50", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_ride_edge", name: "Ride (Edge) Note", offset: 136, word: nib4, range: [0, 128], param: "04 00 01 54", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_ride_bell", name: "Ride (Bell) Note", offset: 140, word: nib4, range: [0, 128], param: "04 00 01 58", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_aux1_head", name: "Aux 1 (Head) Note", offset: 144, word: nib4, range: [0, 128], param: "04 00 01 5C", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_aux1_rim", name: "Aux 1 (Rim) Note", offset: 148, word: nib4, range: [0, 128], param: "04 00 01 60", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_aux2_head", name: "Aux 2 (Head) Note", offset: 152, word: nib4, range: [0, 128], param: "04 00 01 64", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_aux2_rim", name: "Aux 2 (Rim) Note", offset: 156, word: nib4, range: [0, 128], param: "04 00 01 68", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_aux3_head", name: "Aux 3 (Head) Note", offset: 160, word: nib4, range: [0, 128], param: "04 00 01 6C", enum: note_or_off, group: "Note" }
+          - { id: "midi.note_aux3_rim", name: "Aux 3 (Rim) Note", offset: 164, word: nib4, range: [0, 128], param: "04 00 01 70", enum: note_or_off, group: "Note" }
+          - { id: "midi.gate_time_kick", name: "Kick Gate Time", offset: 168, range: [1, 80], param: "04 00 01 74", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_snare_head", name: "Snare (Head) Gate Time", offset: 169, range: [1, 80], param: "04 00 01 75", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_snare_rim", name: "Snare (Rim) Gate Time", offset: 170, range: [1, 80], param: "04 00 01 76", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_tom1_head", name: "Tom 1 (Head) Gate Time", offset: 171, range: [1, 80], param: "04 00 01 77", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_tom1_rim", name: "Tom 1 (Rim) Gate Time", offset: 172, range: [1, 80], param: "04 00 01 78", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_tom2_head", name: "Tom 2 (Head) Gate Time", offset: 173, range: [1, 80], param: "04 00 01 79", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_tom2_rim", name: "Tom 2 (Rim) Gate Time", offset: 174, range: [1, 80], param: "04 00 01 7A", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_tom3_head", name: "Tom 3 (Head) Gate Time", offset: 175, range: [1, 80], param: "04 00 01 7B", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_tom3_rim", name: "Tom 3 (Rim) Gate Time", offset: 176, range: [1, 80], param: "04 00 01 7C", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_hh_bow", name: "Hh (Bow) Gate Time", offset: 177, range: [1, 80], param: "04 00 01 7D", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_hh_edge", name: "Hh (Edge) Gate Time", offset: 178, range: [1, 80], param: "04 00 01 7E", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_crash1_bow", name: "Crash 1 (Bow) Gate Time", offset: 179, range: [1, 80], param: "04 00 01 7F", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_crash1_edge", name: "Crash 1 (Edge) Gate Time", offset: 180, range: [1, 80], param: "04 00 02 00", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_crash2_bow", name: "Crash 2 (Bow) Gate Time", offset: 181, range: [1, 80], param: "04 00 02 01", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_crash2_edge", name: "Crash 2 (Edge) Gate Time", offset: 182, range: [1, 80], param: "04 00 02 02", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_ride_bow", name: "Ride (Bow) Gate Time", offset: 183, range: [1, 80], param: "04 00 02 03", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_ride_edge", name: "Ride (Edge) Gate Time", offset: 184, range: [1, 80], param: "04 00 02 04", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_ride_bell", name: "Ride (Bell) Gate Time", offset: 185, range: [1, 80], param: "04 00 02 05", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_aux1_head", name: "Aux 1 (Head) Gate Time", offset: 186, range: [1, 80], param: "04 00 02 06", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_aux1_rim", name: "Aux 1 (Rim) Gate Time", offset: 187, range: [1, 80], param: "04 00 02 07", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_aux2_head", name: "Aux 2 (Head) Gate Time", offset: 188, range: [1, 80], param: "04 00 02 08", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_aux2_rim", name: "Aux 2 (Rim) Gate Time", offset: 189, range: [1, 80], param: "04 00 02 09", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_aux3_head", name: "Aux 3 (Head) Gate Time", offset: 190, range: [1, 80], param: "04 00 02 0A", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.gate_time_aux3_rim", name: "Aux 3 (Rim) Gate Time", offset: 191, range: [1, 80], param: "04 00 02 0B", display: "value * 0.1", group: "Gate Time" }
+          - { id: "midi.midi_ch_kick", name: "Kick MIDI Ch", offset: 192, range: [0, 16], param: "04 00 02 0C", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_snare_head", name: "Snare (Head) MIDI Ch", offset: 193, range: [0, 16], param: "04 00 02 0D", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_snare_rim", name: "Snare (Rim) MIDI Ch", offset: 194, range: [0, 16], param: "04 00 02 0E", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_tom1_head", name: "Tom 1 (Head) MIDI Ch", offset: 195, range: [0, 16], param: "04 00 02 0F", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_tom1_rim", name: "Tom 1 (Rim) MIDI Ch", offset: 196, range: [0, 16], param: "04 00 02 10", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_tom2_head", name: "Tom 2 (Head) MIDI Ch", offset: 197, range: [0, 16], param: "04 00 02 11", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_tom2_rim", name: "Tom 2 (Rim) MIDI Ch", offset: 198, range: [0, 16], param: "04 00 02 12", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_tom3_head", name: "Tom 3 (Head) MIDI Ch", offset: 199, range: [0, 16], param: "04 00 02 13", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_tom3_rim", name: "Tom 3 (Rim) MIDI Ch", offset: 200, range: [0, 16], param: "04 00 02 14", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_hi_hat_bow", name: "Hi-Hat (Bow) MIDI Ch", offset: 201, range: [0, 16], param: "04 00 02 15", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_hi_hat_edge", name: "Hi-Hat (Edge) MIDI Ch", offset: 202, range: [0, 16], param: "04 00 02 16", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_crash1_bow", name: "Crash 1 (Bow) MIDI Ch", offset: 203, range: [0, 16], param: "04 00 02 17", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_crash1_edge", name: "Crash 1 (Edge) MIDI Ch", offset: 204, range: [0, 16], param: "04 00 02 18", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_crash2_bow", name: "Crash 2 (Bow) MIDI Ch", offset: 205, range: [0, 16], param: "04 00 02 19", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_crash2_edge", name: "Crash 2 (Edge) MIDI Ch", offset: 206, range: [0, 16], param: "04 00 02 1A", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_ride_bow", name: "Ride (Bow) MIDI Ch", offset: 207, range: [0, 16], param: "04 00 02 1B", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_ride_edge", name: "Ride (Edge) MIDI Ch", offset: 208, range: [0, 16], param: "04 00 02 1C", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_ride_bell", name: "Ride (Bell) MIDI Ch", offset: 209, range: [0, 16], param: "04 00 02 1D", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_aux1_head", name: "Aux 1 (Head) MIDI Ch", offset: 210, range: [0, 16], param: "04 00 02 1E", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_aux1_rim", name: "Aux 1 (Rim) MIDI Ch", offset: 211, range: [0, 16], param: "04 00 02 1F", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_aux2_head", name: "Aux 2 (Head) MIDI Ch", offset: 212, range: [0, 16], param: "04 00 02 20", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_aux2_rim", name: "Aux 2 (Rim) MIDI Ch", offset: 213, range: [0, 16], param: "04 00 02 21", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_aux3_head", name: "Aux 3 (Head) MIDI Ch", offset: 214, range: [0, 16], param: "04 00 02 22", group: "MIDI Channel" }
+          - { id: "midi.midi_ch_aux3_rim", name: "Aux 3 (Rim) MIDI Ch", offset: 215, range: [0, 16], param: "04 00 02 23", group: "MIDI Channel" }
+      - section: Master Comp
+        parameters:
+          - { id: "master_comp.switch", name: "Switch", offset: 216, range: [0, 1], param: "04 00 03 00", enum: mastercomp_switch, group: "Master Comp" }
+          - { id: "master_comp.type", name: "Type", offset: 217, range: [0, 7], param: "04 00 03 01", enum: mastercomp_type, group: "Master Comp" }
+          - { id: "master_comp.split_freq", name: "Split Freq", offset: 218, word: nib4, range: [0, 1600], param: "04 00 03 02", group: "Master Comp" }
+          - { id: "master_comp.lo_gain", name: "Lo Gain (dB)", offset: 222, word: nib2, signed: true, range: [-120, 48], param: "04 00 03 06", display: "value * 0.5", group: "Master Comp" }
+          - { id: "master_comp.hi_gain", name: "Hi Gain (dB)", offset: 224, word: nib2, signed: true, range: [-120, 48], param: "04 00 03 08", display: "value * 0.5", group: "Master Comp" }
+          - { id: "master_comp.lo_threshold", name: "Lo Threshold (dB)", offset: 226, word: nib2, signed: true, range: [-60, 0], param: "04 00 03 0A", group: "Master Comp" }
+          - { id: "master_comp.hi_threshold", name: "Hi Threshold (dB)", offset: 228, word: nib2, signed: true, range: [-60, 0], param: "04 00 03 0C", group: "Master Comp" }
+          - { id: "master_comp.lo_ratio", name: "Lo Ratio", offset: 230, range: [0, 7], param: "04 00 03 0E", enum: mastercomp_ratio, group: "Master Comp" }
+          - { id: "master_comp.hi_ratio", name: "Hi Ratio", offset: 231, range: [0, 7], param: "04 00 03 0F", enum: mastercomp_ratio, group: "Master Comp" }
+          - { id: "master_comp.lo_knee", name: "Lo Knee", offset: 232, range: [0, 3], param: "04 00 03 10", enum: mastercomp_knee, group: "Master Comp" }
+          - { id: "master_comp.hi_knee", name: "Hi Knee", offset: 233, range: [0, 3], param: "04 00 03 11", enum: mastercomp_knee, group: "Master Comp" }
+          - { id: "master_comp.lo_attack", name: "Lo Attack", offset: 234, range: [0, 100], param: "04 00 03 12", group: "Master Comp" }
+          - { id: "master_comp.hi_attack", name: "Hi Attack", offset: 235, range: [0, 100], param: "04 00 03 13", group: "Master Comp" }
+          - { id: "master_comp.lo_release", name: "Lo Release (ms)", offset: 236, range: [0, 99], param: "04 00 03 14", display: "10 + value * 10", group: "Master Comp" }
+          - { id: "master_comp.hi_release", name: "Hi Release (ms)", offset: 237, range: [0, 99], param: "04 00 03 15", display: "10 + value * 10", group: "Master Comp" }
+          - { id: "master_comp.balance", name: "Balance", offset: 238, range: [1, 100], param: "04 00 03 16", group: "Master Comp" }
+      - section: Master EQ
+        parameters:
+          - { id: "master_eq.switch", name: "Switch", offset: 239, range: [0, 1], param: "04 00 04 00", enum: off_on, group: "Master EQ" }
+          - { id: "master_eq.low_eq_type", name: "Low Eq Type", offset: 240, range: [0, 1], param: "04 00 04 01", enum: low_eq_type, group: "Master EQ" }
+          - { id: "master_eq.low_freq", name: "Low Freq", offset: 241, range: [0, 17], param: "04 00 04 02", enum: low_freq, group: "Master EQ" }
+          - { id: "master_eq.low_q", name: "Low Q", offset: 242, range: [0, 4], param: "04 00 04 03", enum: low_q, group: "Master EQ" }
+          - { id: "master_eq.low_gain", name: "Low Gain (dB)", offset: 243, word: nib2, signed: true, range: [-12, 12], param: "04 00 04 04", group: "Master EQ" }
+          - { id: "master_eq.mid_1_freq", name: "Mid 1 Freq", offset: 245, range: [0, 29], param: "04 00 04 06", enum: mid_1_freq, group: "Master EQ" }
+          - { id: "master_eq.mid_1_q", name: "Mid 1 Q", offset: 246, range: [0, 4], param: "04 00 04 07", enum: low_q, group: "Master EQ" }
+          - { id: "master_eq.mid_1_gain", name: "Mid 1 Gain (dB)", offset: 247, word: nib2, signed: true, range: [-12, 12], param: "04 00 04 08", group: "Master EQ" }
+          - { id: "master_eq.mid_2_freq", name: "Mid 2 Freq", offset: 249, range: [0, 29], param: "04 00 04 0A", enum: mid_1_freq, group: "Master EQ" }
+          - { id: "master_eq.mid_2_q", name: "Mid 2 Q", offset: 250, range: [0, 4], param: "04 00 04 0B", enum: low_q, group: "Master EQ" }
+          - { id: "master_eq.mid_2_gain", name: "Mid 2 Gain (dB)", offset: 251, word: nib2, signed: true, range: [-12, 12], param: "04 00 04 0C", group: "Master EQ" }
+          - { id: "master_eq.high_eq_type", name: "High Eq Type", offset: 253, range: [0, 1], param: "04 00 04 0E", enum: low_eq_type, group: "Master EQ" }
+          - { id: "master_eq.high_freq", name: "High Freq", offset: 254, range: [0, 12], param: "04 00 04 0F", enum: high_freq, group: "Master EQ" }
+          - { id: "master_eq.high_q", name: "High Q", offset: 255, range: [0, 4], param: "04 00 04 10", enum: low_q, group: "Master EQ" }
+          - { id: "master_eq.high_gain", name: "High Gain (dB)", offset: 256, word: nib2, signed: true, range: [-12, 12], param: "04 00 04 11", group: "Master EQ" }
+      - repeat: { as: mfx, from: 1, count: 3, stride: 134, base: 258 }
+        section: "MFX {mfx}"
+        param_base: "04 00 10 00"
+        param_stride: "00 00 02 00"
+        parameters:
+          - { id: "type", name: "Type", offset: 0, range: [0, 29], param: 0x0, enum: mfx_type, group: "MFX" }
+          - { id: "switch", name: "Switch", offset: 1, range: [0, 1], param: 0x1, enum: off_on, group: "MFX" }
+          - { id: "level", name: "Level", offset: 2, word: nib4, signed: true, range: [-601, 60], param: 0x2, display: "td27_db(value)", group: "MFX" }
+          - { id: "params", offset: 6, length: 128, raw: true, union: mfx, union_on: "mfx{mfx}.type", group: "MFX" }
+      - repeat: { as: input, from: 1, count: 24, stride: 166, base: 660 }
+        section: "Input {input}"
+        caption: { row: "{td27_input(input)}", title: "Input {input} · {td27_input(input)}", column: Input }
+        table: [main.instrument, main.volume, main.pad_pitch, main.pad_decay, pan, sub_inst_switch]
+        param_base: "04 00 20 00"
+        param_stride: "00 00 01 00"
+        parameters:
+          - { id: "pan", name: "Pan", offset: 0, word: nib2, signed: true, range: [-30, 30], param: 0x0, enum: pan, group: "Pad" }
+          - { id: "minimum_volume", name: "Minimum Volume", offset: 2, range: [0, 15], param: 0x2, group: "Pad" }
+          - { id: "maximum_volume", name: "Maximum Volume", offset: 3, word: nib2, signed: true, range: [-5, 0], param: 0x3, group: "Pad" }
+          - { id: "mute_group_send", name: "Mute Group Send", offset: 5, range: [0, 8], param: 0x5, enum: mute_group_send, group: "Pad" }
+          - { id: "mute_group_receive", name: "Mute Group Receive", offset: 6, range: [0, 8], param: 0x6, enum: mute_group_send, group: "Pad" }
+          - { id: "sub_inst_switch", name: "Sub Inst Switch", offset: 7, range: [0, 1], param: 0x7, enum: sub_inst_switch, group: "Pad" }
+          - { id: "layer_type", name: "Layer Type", offset: 8, range: [0, 4], param: 0x8, enum: layer_type, group: "Pad" }
+          - { id: "layer_fade_point", name: "Layer Fade Point", offset: 9, word: nib4, range: [1, 159], param: 0x9, group: "Pad" }
+          - { id: "eq_switch", name: "Eq Switch", offset: 13, range: [0, 1], param: 0xD, enum: eq_switch, group: "Pad" }
+          - { id: "eq_low_freq", name: "Eq Low Freq", offset: 14, range: [0, 17], param: 0xE, enum: low_freq, group: "Pad" }
+          - { id: "eq_low_gain", name: "Eq Low Gain (dB)", offset: 15, word: nib2, signed: true, range: [-15, 15], param: 0xF, group: "Pad" }
+          - { id: "eq_mid_freq", name: "Eq Mid Freq", offset: 17, range: [0, 29], param: 0x11, enum: mid_1_freq, group: "Pad" }
+          - { id: "eq_mid_q", name: "Eq Mid Q", offset: 18, range: [0, 4], param: 0x12, enum: low_q, group: "Pad" }
+          - { id: "eq_mid_gain", name: "Eq Mid Gain (dB)", offset: 19, word: nib2, signed: true, range: [-15, 15], param: 0x13, group: "Pad" }
+          - { id: "eq_high_freq", name: "Eq High Freq", offset: 21, range: [0, 12], param: 0x15, enum: high_freq, group: "Pad" }
+          - { id: "eq_high_gain", name: "Eq High Gain (dB)", offset: 22, word: nib2, signed: true, range: [-15, 15], param: 0x16, group: "Pad" }
+          - { id: "mfx_send_level", name: "MFX Send Level", offset: 24, word: nib4, signed: true, range: [-601, 60], param: 0x18, display: "td27_db(value)", group: "Pad" }
+          - { id: "mfx_assign", name: "MFX Assign", offset: 28, range: [1, 3], param: 0x1C, enum: mfx_assign, group: "Pad" }
+          - { id: "pedal_bend_range", name: "Pedal Bend Range", offset: 29, word: nib2, signed: true, range: [-24, 24], param: 0x1D, group: "Pad" }
+          - { id: "position_control", name: "Position Control", offset: 31, range: [0, 1], param: 0x1F, enum: off_on, group: "Pad" }
+          - { id: "position_area", name: "Position Area", offset: 32, range: [0, 10], param: 0x20, enum: position_area, group: "Pad" }
+          - { id: "room_send_level", name: "Room Send Level", offset: 33, word: nib4, signed: true, range: [-601, 60], param: 0x21, display: "td27_db(value)", group: "Pad" }
+          - { id: "overhead_send_level", name: "Overhead Send Level", offset: 37, word: nib4, signed: true, range: [-601, 60], param: 0x25, display: "td27_db(value)", group: "Pad" }
+          - { id: "overhead_send_filter_select", name: "Overhead Send Filter Select", offset: 41, range: [0, 4], param: 0x29, enum: overhead_send_filter_select, group: "Pad" }
+          - { id: "layer_fade_end", name: "Layer Fade End", offset: 42, word: nib4, range: [1, 159], param: 0x2A, group: "Pad" }
+          - { id: "main.instrument", name: "Instrument", widget: menu, offset: 46, word: nib4, range: [0, 728], param: 0x1000, enum: instruments, group: "Main Instrument" }
+          - { id: "main.volume", name: "Volume", offset: 50, word: nib4, signed: true, range: [-601, 60], param: 0x1004, display: "td27_db(value)", group: "Main Instrument" }
+          - { id: "main.inst_bank", name: "Inst Bank", offset: 54, range: [0, 1], param: 0x1008, enum: inst_bank, group: "Main Instrument" }
+          - { id: "main.transient_switch", name: "Transient Switch", offset: 55, range: [0, 1], param: 0x1009, enum: off_on, group: "Main Instrument" }
+          - { id: "main.transient_time", name: "Transient Time", offset: 56, range: [1, 10], param: 0x100A, group: "Main Instrument" }
+          - { id: "main.transient_attack", name: "Transient Attack", offset: 57, word: nib2, signed: true, range: [-100, 100], param: 0x100B, group: "Main Instrument" }
+          - { id: "main.transient_release", name: "Transient Release", offset: 59, word: nib2, signed: true, range: [-100, 100], param: 0x100D, group: "Main Instrument" }
+          - { id: "main.transient_gain", name: "Transient Gain (dB)", offset: 61, word: nib2, signed: true, range: [-120, 60], param: 0x100F, display: "value * 0.1", group: "Main Instrument" }
+          - { id: "main.dynamic_enhancer_switch", name: "Dynamic Enhancer Switch", offset: 63, range: [0, 2], param: 0x1011, enum: dynamic_enhancer_switch, group: "Main Instrument" }
+          - { id: "main.pad_decay", name: "Pad Decay", offset: 64, range: [1, 100], param: 0x1012, group: "Main Instrument" }
+          - { id: "main.pad_pitch", name: "Pad Pitch", offset: 65, word: nib4, signed: true, range: [-4800, 4800], param: 0x1013, group: "Main Instrument" }
+          - { id: "main.pad_pitch_sweep", name: "Pad Pitch Sweep", offset: 69, word: nib2, signed: true, range: [-100, 100], param: 0x1017, group: "Main Instrument" }
+          - { id: "main.user_sample_transient_type", name: "User Sample Transient Type", offset: 71, range: [0, 3], param: 0x1019, enum: user_sample_transient_type, group: "Main Instrument" }
+          - { id: "main.transient_attack_type", name: "Transient Attack Type", offset: 72, range: [0, 2], param: 0x101A, enum: transient_attack_type, group: "Main Instrument" }
+          - { id: "sub.instrument", name: "Instrument", widget: menu, offset: 73, word: nib4, range: [0, 728], param: 0x2000, enum: instruments, group: "Sub Instrument" }
+          - { id: "sub.volume", name: "Volume", offset: 77, word: nib4, signed: true, range: [-601, 60], param: 0x2004, display: "td27_db(value)", group: "Sub Instrument" }
+          - { id: "sub.inst_bank", name: "Inst Bank", offset: 81, range: [0, 1], param: 0x2008, enum: inst_bank, group: "Sub Instrument" }
+          - { id: "sub.transient_switch", name: "Transient Switch", offset: 82, range: [0, 1], param: 0x2009, enum: off_on, group: "Sub Instrument" }
+          - { id: "sub.transient_time", name: "Transient Time", offset: 83, range: [1, 10], param: 0x200A, group: "Sub Instrument" }
+          - { id: "sub.transient_attack", name: "Transient Attack", offset: 84, word: nib2, signed: true, range: [-100, 100], param: 0x200B, group: "Sub Instrument" }
+          - { id: "sub.transient_release", name: "Transient Release", offset: 86, word: nib2, signed: true, range: [-100, 100], param: 0x200D, group: "Sub Instrument" }
+          - { id: "sub.transient_gain", name: "Transient Gain (dB)", offset: 88, word: nib2, signed: true, range: [-120, 60], param: 0x200F, display: "value * 0.1", group: "Sub Instrument" }
+          - { id: "sub.dynamic_enhancer_switch", name: "Dynamic Enhancer Switch", offset: 90, range: [0, 2], param: 0x2011, enum: dynamic_enhancer_switch, group: "Sub Instrument" }
+          - { id: "sub.pad_decay", name: "Pad Decay", offset: 91, range: [1, 100], param: 0x2012, group: "Sub Instrument" }
+          - { id: "sub.pad_pitch", name: "Pad Pitch", offset: 92, word: nib4, signed: true, range: [-4800, 4800], param: 0x2013, group: "Sub Instrument" }
+          - { id: "sub.pad_pitch_sweep", name: "Pad Pitch Sweep", offset: 96, word: nib2, signed: true, range: [-100, 100], param: 0x2017, group: "Sub Instrument" }
+          - { id: "sub.user_sample_transient_type", name: "User Sample Transient Type", offset: 98, range: [0, 3], param: 0x2019, enum: user_sample_transient_type, group: "Sub Instrument" }
+          - { id: "sub.transient_attack_type", name: "Transient Attack Type", offset: 99, range: [0, 2], param: 0x201A, enum: transient_attack_type, group: "Sub Instrument" }
+          - { id: "main.vedit", offset: 100, length: 33, raw: true, union: vedit, union_on: "input{input}.main.instrument", group: "Main Instrument" }
+          - { id: "sub.vedit", offset: 133, length: 33, raw: true, union: vedit, union_on: "input{input}.sub.instrument", group: "Sub Instrument" }
+      - repeat: { as: pad, from: 1, count: 12, stride: 11, base: 4644 }
+        section: "Pad {pad}"
+        caption: { row: "{td27_pad(pad)}", title: "Pad {pad} · {td27_pad(pad)}", column: Pad }
+        param_base: "04 01 40 00"
+        param_stride: "00 00 01 00"
+        parameters:
+          - { id: "mfx_dry_wet", name: "MFX Dry+Wet", offset: 0, range: [0, 1], param: 0x0, enum: mfx_dry_wet, group: "Pad Comp" }
+          - { id: "comp_switch", name: "Comp Switch", offset: 1, range: [0, 1], param: 0x1, enum: mastercomp_switch, group: "Pad Comp" }
+          - { id: "comp_type", name: "Comp Type", offset: 2, range: [0, 10], param: 0x2, enum: comp_type, group: "Pad Comp" }
+          - { id: "gain", name: "Gain (dB)", offset: 3, word: nib2, signed: true, range: [-48, 48], param: 0x3, display: "value * 0.5", group: "Pad Comp" }
+          - { id: "threshold", name: "Threshold (dB)", offset: 5, word: nib2, signed: true, range: [-48, 0], param: 0x5, group: "Pad Comp" }
+          - { id: "ratio", name: "Ratio", offset: 7, range: [0, 7], param: 0x7, enum: mastercomp_ratio, group: "Pad Comp" }
+          - { id: "knee", name: "Knee", offset: 8, range: [0, 3], param: 0x8, enum: pad_knee, group: "Pad Comp" }
+          - { id: "attack", name: "Attack", offset: 9, range: [0, 100], param: 0x9, group: "Pad Comp" }
+          - { id: "release", name: "Release (ms)", offset: 10, range: [0, 99], param: 0xA, display: "10 + value * 10", group: "Pad Comp" }
+      - section: Room
+        parameters:
+          - { id: "room.switch", name: "Switch", offset: 4776, range: [0, 1], param: "04 01 60 00", enum: room_switch, group: "Room" }
+          - { id: "room.type", name: "Type", offset: 4777, range: [0, 1], param: "04 01 60 01", enum: room_type, group: "Room" }
+          - { id: "room.level", name: "Level", offset: 4778, word: nib4, signed: true, range: [-601, 60], param: "04 01 60 02", display: "td27_db(value)", group: "Room" }
+          - { id: "room.params", offset: 4782, length: 80, raw: true, union: room, union_on: "room.type", group: "Room" }
+      - section: Overhead
+        parameters:
+          - { id: "overhead.switch", name: "Switch", offset: 4862, range: [0, 1], param: "04 01 70 00", enum: overhead_switch, group: "Overhead" }
+          - { id: "overhead.mic_type", name: "Mic Type", offset: 4863, range: [0, 9], param: "04 01 70 01", enum: mic_type, group: "Overhead" }
+          - { id: "overhead.mic_width", name: "Mic Width", offset: 4864, range: [0, 4], param: "04 01 70 02", group: "Overhead" }
+          - { id: "overhead.level", name: "Level", offset: 4865, word: nib4, signed: true, range: [-601, 120], param: "04 01 70 03", display: "td27_db(value)", group: "Overhead" }
+          - { id: "overhead.pre_limiter_comp_switch", name: "Pre Limiter Comp Switch", offset: 4869, range: [0, 1], param: "04 01 70 07", enum: mastercomp_switch, group: "Overhead" }
+          - { id: "overhead.pre_limiter_gain", name: "Pre Limiter Gain (dB)", offset: 4870, word: nib2, signed: true, range: [-48, 48], param: "04 01 70 08", display: "value * 0.5", group: "Overhead" }
+          - { id: "overhead.pre_limiter_threshold", name: "Pre Limiter Threshold (dB)", offset: 4872, word: nib2, signed: true, range: [-60, 0], param: "04 01 70 0A", group: "Overhead" }
+          - { id: "overhead.pre_limiter_ratio", name: "Pre Limiter Ratio", offset: 4874, range: [0, 7], param: "04 01 70 0C", enum: mastercomp_ratio, group: "Overhead" }
+          - { id: "overhead.pre_limiter_knee", name: "Pre Limiter Knee", offset: 4875, range: [0, 3], param: "04 01 70 0D", enum: pad_knee, group: "Overhead" }
+          - { id: "overhead.pre_limiter_attack", name: "Pre Limiter Attack", offset: 4876, range: [0, 100], param: "04 01 70 0E", group: "Overhead" }
+          - { id: "overhead.pre_limiter_release", name: "Pre Limiter Release (ms)", offset: 4877, range: [0, 99], param: "04 01 70 0F", display: "10 + value * 10", group: "Overhead" }
+          - { id: "overhead.comp_switch", name: "Comp Switch", offset: 4878, range: [0, 1], param: "04 01 70 10", enum: mastercomp_switch, group: "Overhead" }
+          - { id: "overhead.comp_gain", name: "Comp Gain (dB)", offset: 4879, word: nib2, signed: true, range: [-48, 48], param: "04 01 70 11", display: "value * 0.5", group: "Overhead" }
+          - { id: "overhead.comp_threshold", name: "Comp Threshold (dB)", offset: 4881, word: nib2, signed: true, range: [-60, 0], param: "04 01 70 13", group: "Overhead" }
+          - { id: "overhead.comp_ratio", name: "Comp Ratio", offset: 4883, range: [0, 7], param: "04 01 70 15", enum: mastercomp_ratio, group: "Overhead" }
+          - { id: "overhead.comp_knee", name: "Comp Knee", offset: 4884, range: [0, 3], param: "04 01 70 16", enum: pad_knee, group: "Overhead" }
+          - { id: "overhead.comp_attack", name: "Comp Attack", offset: 4885, range: [0, 100], param: "04 01 70 17", group: "Overhead" }
+          - { id: "overhead.comp_release", name: "Comp Release (ms)", offset: 4886, range: [0, 99], param: "04 01 70 18", display: "10 + value * 10", group: "Overhead" }
+          - { id: "overhead.output_width", name: "Output Width", offset: 4887, range: [0, 6], param: "04 01 70 19", enum: output_width, group: "Overhead" }
+          - { id: "overhead.eq_low_freq", name: "EQ Low Freq", offset: 4888, range: [0, 29], param: "04 01 70 1A", enum: mid_1_freq, group: "Overhead" }
+          - { id: "overhead.eq_mid_freq", name: "EQ Mid Freq", offset: 4889, range: [0, 29], param: "04 01 70 1B", enum: mid_1_freq, group: "Overhead" }
+          - { id: "overhead.eq_high_freq", name: "EQ High Freq", offset: 4890, range: [0, 29], param: "04 01 70 1C", enum: mid_1_freq, group: "Overhead" }
+          - { id: "overhead.eq_mid_q", name: "EQ Mid Q", offset: 4891, range: [0, 4], param: "04 01 70 1D", enum: low_q, group: "Overhead" }
+          - { id: "overhead.eq_low_gain", name: "EQ Low Gain (dB)", offset: 4892, word: nib4, signed: true, range: [-400, 150], param: "04 01 70 1E", display: "value * 0.1", group: "Overhead" }
+          - { id: "overhead.eq_mid_gain", name: "EQ Mid Gain (dB)", offset: 4896, word: nib4, signed: true, range: [-400, 150], param: "04 01 70 22", display: "value * 0.1", group: "Overhead" }
+          - { id: "overhead.eq_high_gain", name: "EQ High Gain (dB)", offset: 4900, word: nib4, signed: true, range: [-400, 150], param: "04 01 70 26", display: "value * 0.1", group: "Overhead" }
+          - { id: "overhead.filter_1_type", name: "Filter 1 Type", offset: 4904, range: [0, 5], param: "04 01 70 2A", enum: filter_1_type, group: "Overhead" }
+          - { id: "overhead.filter_2_type", name: "Filter 2 Type", offset: 4905, range: [0, 5], param: "04 01 70 2B", enum: filter_1_type, group: "Overhead" }
+          - { id: "overhead.filter_3_type", name: "Filter 3 Type", offset: 4906, range: [0, 5], param: "04 01 70 2C", enum: filter_1_type, group: "Overhead" }
+          - { id: "overhead.filter_4_type", name: "Filter 4 Type", offset: 4907, range: [0, 5], param: "04 01 70 2D", enum: filter_1_type, group: "Overhead" }
+          - { id: "overhead.filter_1_freq", name: "Filter 1 Freq", offset: 4908, word: nib4, range: [0, 29], param: "04 01 70 2E", enum: mid_1_freq, group: "Overhead" }
+          - { id: "overhead.filter_2_freq", name: "Filter 2 Freq", offset: 4912, word: nib4, range: [0, 29], param: "04 01 70 32", enum: mid_1_freq, group: "Overhead" }
+          - { id: "overhead.filter_3_freq", name: "Filter 3 Freq", offset: 4916, word: nib4, range: [0, 29], param: "04 01 70 36", enum: mid_1_freq, group: "Overhead" }
+          - { id: "overhead.filter_4_freq", name: "Filter 4 Freq", offset: 4920, word: nib4, range: [0, 29], param: "04 01 70 3A", enum: mid_1_freq, group: "Overhead" }
+          - { id: "overhead.filter_1_gain", name: "Filter 1 Gain (dB)", offset: 4924, word: nib4, signed: true, range: [-400, 150], param: "04 01 70 3E", display: "value * 0.1", group: "Overhead" }
+          - { id: "overhead.filter_2_gain", name: "Filter 2 Gain (dB)", offset: 4928, word: nib4, signed: true, range: [-400, 150], param: "04 01 70 42", display: "value * 0.1", group: "Overhead" }
+          - { id: "overhead.filter_3_gain", name: "Filter 3 Gain (dB)", offset: 4932, word: nib4, signed: true, range: [-400, 150], param: "04 01 70 46", display: "value * 0.1", group: "Overhead" }
+          - { id: "overhead.filter_4_gain", name: "Filter 4 Gain (dB)", offset: 4936, word: nib4, signed: true, range: [-400, 150], param: "04 01 70 4A", display: "value * 0.1", group: "Overhead" }
+          - { id: "overhead.filter_1_q", name: "Filter 1 Q", offset: 4940, range: [0, 4], param: "04 01 70 4E", enum: low_q, group: "Overhead" }
+          - { id: "overhead.filter_2_q", name: "Filter 2 Q", offset: 4941, range: [0, 4], param: "04 01 70 4F", enum: low_q, group: "Overhead" }
+          - { id: "overhead.filter_3_q", name: "Filter 3 Q", offset: 4942, range: [0, 4], param: "04 01 70 50", enum: low_q, group: "Overhead" }
+          - { id: "overhead.filter_4_q", name: "Filter 4 Q", offset: 4943, range: [0, 4], param: "04 01 70 51", enum: low_q, group: "Overhead" }
+          - { id: "overhead.distance", name: "Distance", offset: 4944, range: [0, 6], param: "04 01 70 52", group: "Overhead" }
+
+  setup:
+    label: Setup
+    size: 71
+    area: setup_memory
+    recall: false              # the unit's own settings: backed up, never sent on project load
+    param_message: data_set
+    parameters:
+      - section: Output
+        parameters:
+          - { id: "output.master_assign_kick", name: "Master Assign (Kick)", offset: 0, range: [0, 1], param: "01 00 00 00", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_snare", name: "Master Assign (Snare)", offset: 1, range: [0, 1], param: "01 00 00 01", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_tom_1", name: "Master Assign (Tom 1)", offset: 2, range: [0, 1], param: "01 00 00 02", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_tom_2", name: "Master Assign (Tom 2)", offset: 3, range: [0, 1], param: "01 00 00 03", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_tom_3", name: "Master Assign (Tom 3)", offset: 4, range: [0, 1], param: "01 00 00 04", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_hi_hat", name: "Master Assign (Hi-Hat)", offset: 5, range: [0, 1], param: "01 00 00 05", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_crash_1", name: "Master Assign (Crash 1)", offset: 6, range: [0, 1], param: "01 00 00 06", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_crash_2", name: "Master Assign (Crash 2)", offset: 7, range: [0, 1], param: "01 00 00 07", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_ride", name: "Master Assign (Ride)", offset: 8, range: [0, 1], param: "01 00 00 08", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_aux_1", name: "Master Assign (Aux 1)", offset: 9, range: [0, 1], param: "01 00 00 09", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_aux_2", name: "Master Assign (Aux 2)", offset: 10, range: [0, 1], param: "01 00 00 0A", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_aux_3", name: "Master Assign (Aux 3)", offset: 11, range: [0, 1], param: "01 00 00 0B", enum: master_assign, automatable: false }
+          - { id: "output.direct_assign_kick", name: "Direct Assign (Kick)", offset: 12, range: [0, 6], param: "01 00 00 0C", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_snare", name: "Direct Assign (Snare)", offset: 13, range: [0, 6], param: "01 00 00 0D", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_tom_1", name: "Direct Assign (Tom 1)", offset: 14, range: [0, 6], param: "01 00 00 0E", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_tom_2", name: "Direct Assign (Tom 2)", offset: 15, range: [0, 6], param: "01 00 00 0F", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_tom_3", name: "Direct Assign (Tom 3)", offset: 16, range: [0, 6], param: "01 00 00 10", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_hi_hat", name: "Direct Assign (Hi-Hat)", offset: 17, range: [0, 6], param: "01 00 00 11", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_crash_1", name: "Direct Assign (Crash 1)", offset: 18, range: [0, 6], param: "01 00 00 12", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_crash_2", name: "Direct Assign (Crash 2)", offset: 19, range: [0, 6], param: "01 00 00 13", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_ride", name: "Direct Assign (Ride)", offset: 20, range: [0, 6], param: "01 00 00 14", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_aux_1", name: "Direct Assign (Aux 1)", offset: 21, range: [0, 6], param: "01 00 00 15", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_aux_2", name: "Direct Assign (Aux 2)", offset: 22, range: [0, 6], param: "01 00 00 16", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_aux_3", name: "Direct Assign (Aux 3)", offset: 23, range: [0, 6], param: "01 00 00 17", enum: direct_assign_kick, automatable: false }
+          - { id: "output.master_assign_mfx1", name: "Master Assign (MFX1)", offset: 24, range: [0, 1], param: "01 00 00 18", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_mfx2", name: "Master Assign (MFX2)", offset: 25, range: [0, 1], param: "01 00 00 19", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_mfx3", name: "Master Assign (MFX3)", offset: 26, range: [0, 1], param: "01 00 00 1A", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_song", name: "Master Assign (Song)", offset: 27, range: [0, 1], param: "01 00 00 1B", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_click", name: "Master Assign (Click)", offset: 28, range: [0, 1], param: "01 00 00 1C", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_mix_in", name: "Master Assign (Mix In)", offset: 29, range: [0, 1], param: "01 00 00 1D", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_usb_in_main", name: "Master Assign (USB In Main)", offset: 30, range: [0, 1], param: "01 00 00 1E", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_usb_in_sub", name: "Master Assign (USB In Sub)", offset: 31, range: [0, 1], param: "01 00 00 1F", enum: master_assign, automatable: false }
+          - { id: "output.direct_assign_mfx1", name: "Direct Assign (MFX1)", offset: 32, range: [0, 6], param: "01 00 00 20", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_mfx2", name: "Direct Assign (MFX2)", offset: 33, range: [0, 6], param: "01 00 00 21", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_mfx3", name: "Direct Assign (MFX3)", offset: 34, range: [0, 6], param: "01 00 00 22", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_song", name: "Direct Assign (Song)", offset: 35, range: [0, 6], param: "01 00 00 23", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_click", name: "Direct Assign (Click)", offset: 36, range: [0, 6], param: "01 00 00 24", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_mixin", name: "Direct Assign (Mixin)", offset: 37, range: [0, 6], param: "01 00 00 25", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_usb_in_main", name: "Direct Assign (USB In Main)", offset: 38, range: [0, 6], param: "01 00 00 26", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_usb_in_sub", name: "Direct Assign (USB In Sub)", offset: 39, range: [0, 6], param: "01 00 00 27", enum: direct_assign_kick, automatable: false }
+          - { id: "output.master_output_mode", name: "Master Output Mode", offset: 40, range: [0, 1], param: "01 00 00 28", enum: master_output_mode, automatable: false }
+          - { id: "output.padeq_comp_to_direct", name: "PadEq/Comp to Direct", offset: 41, range: [0, 1], param: "01 00 00 29", enum: off_on, automatable: false }
+          - { id: "output.pad_comp_to_phones", name: "Pad Comp to Phones", offset: 42, range: [0, 1], param: "01 00 00 2A", enum: off_on, automatable: false }
+          - { id: "output.direct_output_gain", name: "Direct Output Gain (dB)", offset: 43, word: nib2, signed: true, range: [-12, 12], param: "01 00 00 2B", display: "value * 1.0", automatable: false }
+          - { id: "output.locut_frequency", name: "LoCut Frequency", offset: 45, range: [0, 10], param: "01 00 00 2D", enum: locut_frequency, automatable: false }
+          - { id: "output.master_output_locut_switch", name: "Master Output LoCut Switch", offset: 46, range: [0, 1], param: "01 00 00 2E", enum: off_on, automatable: false }
+          - { id: "output.phones_output_locut_switch", name: "Phones Output LoCut Switch", offset: 47, range: [0, 1], param: "01 00 00 2F", enum: off_on, automatable: false }
+          - { id: "output.direct_output_locut_switch", name: "Direct Output LoCut Switch", offset: 48, range: [0, 1], param: "01 00 00 30", enum: off_on, automatable: false }
+          - { id: "output.master_assign_overhead", name: "Master Assign (Overhead)", offset: 49, range: [0, 1], param: "01 00 00 31", enum: master_assign, automatable: false }
+          - { id: "output.master_assign_room", name: "Master Assign (Room)", offset: 50, range: [0, 1], param: "01 00 00 32", enum: master_assign, automatable: false }
+          - { id: "output.direct_assign_overhead", name: "Direct Assign (Overhead)", offset: 51, range: [0, 6], param: "01 00 00 33", enum: direct_assign_kick, automatable: false }
+          - { id: "output.direct_assign_room", name: "Direct Assign (Room)", offset: 52, range: [0, 6], param: "01 00 00 34", enum: direct_assign_kick, automatable: false }
+          - { id: "output.master_output_gain", name: "Master Output Gain (dB)", offset: 54, word: nib2, signed: true, range: [-12, 12], param: "01 00 00 36", display: "value * 1.0", automatable: false }
+          - { id: "output.phones_output_gain", name: "Phones Output Gain (dB)", offset: 56, word: nib2, signed: true, range: [-12, 12], param: "01 00 00 38", display: "value * 1.0", automatable: false }
+      - section: Control
+        parameters:
+          - { id: "control.trig_bank_number", name: "Trig Bank Number", offset: 58, range: [0, 7], param: "01 00 01 00", display: "1 + value", automatable: false }
+      - section: Click
+        parameters:
+          - { id: "click.sound", name: "Sound", offset: 59, range: [0, 14], param: "01 00 02 00", enum: click_sound, automatable: false }
+          - { id: "click.click_pan", name: "Click Pan", offset: 60, word: nib2, signed: true, range: [-30, 30], param: "01 00 02 01", enum: pan, automatable: false }
+          - { id: "click.level", name: "Level", offset: 62, word: nib4, signed: true, range: [-601, 60], param: "01 00 02 03", display: "td27_db(value)", automatable: false }
+      - section: Misc
+        parameters:
+          - { id: "misc.mix_in_gain", name: "Mix In Gain", offset: 66, range: [0, 2], param: "01 00 03 00", enum: mix_in_gain, automatable: false }
+          - { id: "misc.usb_audio_input_gain", name: "USB Audio Input Gain (dB)", offset: 67, word: nib2, signed: true, range: [-36, 12], param: "01 00 03 01", automatable: false }
+          - { id: "misc.usb_audio_output_gain", name: "USB Audio Output Gain (dB)", offset: 69, word: nib2, signed: true, range: [-24, 24], param: "01 00 03 03", automatable: false }
+
+  trigger_bank:
+    label: Trigger Bank
+    size: 550
+    area: trigger_memory
+    recall: false
+    parameters:
+      - { id: "name", name: "Trigger Bank Name", offset: 0, length: 32, raw: true }
+      - { id: "hi_hat_vh_12_offset", name: "Hi-Hat VH-12 Offset", offset: 32, word: nib4, signed: true, range: [-100, 100], automatable: false }
+      - { id: "hi_hat_vh_13_offset", name: "Hi-Hat VH-13 Offset", offset: 36, word: nib4, signed: true, range: [-100, 100], automatable: false }
+      - { id: "hi_hat_vh_12_foot_splash_sens", name: "Hi-Hat VH-12 Foot Splash Sens", offset: 40, word: nib2, signed: true, range: [-10, 10], automatable: false }
+      - { id: "hi_hat_vh_13_foot_splash_sens", name: "Hi-Hat VH-13 Foot Splash Sens", offset: 42, word: nib2, signed: true, range: [-10, 10], automatable: false }
+      - { id: "hi_hat_fd_foot_splash_sens", name: "Hi-Hat FD Foot Splash Sens", offset: 44, word: nib2, signed: true, range: [-10, 10], automatable: false }
+      - { id: "hi_hat_vh_12_noise_cancel", name: "Hi-Hat VH-12 Noise Cancel", offset: 46, range: [0, 2], display: "1 + value", automatable: false }
+      - { id: "hi_hat_vh_13_noise_cancel", name: "Hi-Hat VH-13 Noise Cancel", offset: 47, range: [0, 2], display: "1 + value", automatable: false }
+      - { id: "hi_hat_cc_max", name: "Hi-Hat CC Max", offset: 48, range: [0, 1], enum: hi_hat_cc_max, automatable: false }
+      - { id: "analog_xstick_threshold", name: "Analog XStick Threshold", offset: 49, range: [0, 127], automatable: false }
+      - { id: "xtalk_cancel_rate_1_kick", name: "XTalk Cancel Rate 1 (Kick)", offset: 50, range: [0, 80], automatable: false }
+      - { id: "xtalk_cancel_rate_2_snare", name: "XTalk Cancel Rate 2 (Snare)", offset: 51, range: [0, 80], automatable: false }
+      - { id: "xtalk_cancel_rate_3_tom_1", name: "XTalk Cancel Rate 3 (Tom 1)", offset: 52, range: [0, 80], automatable: false }
+      - { id: "xtalk_cancel_rate_4_tom_2", name: "XTalk Cancel Rate 4 (Tom 2)", offset: 53, range: [0, 80], automatable: false }
+      - { id: "xtalk_cancel_rate_5_tom_3", name: "XTalk Cancel Rate 5 (Tom 3)", offset: 54, range: [0, 80], automatable: false }
+      - { id: "xtalk_cancel_rate_6_tom_4", name: "XTalk Cancel Rate 6 (Tom 4)", offset: 55, range: [0, 80], automatable: false }
+      - { id: "xtalk_cancel_rate_7_hi_hat", name: "XTalk Cancel Rate 7 (Hi-Hat)", offset: 56, range: [0, 80], automatable: false }
+      - { id: "xtalk_cancel_rate_8_crash_1", name: "XTalk Cancel Rate 8 (Crash 1)", offset: 57, range: [0, 80], automatable: false }
+      - { id: "xtalk_cancel_rate_9_crash_2", name: "XTalk Cancel Rate 9 (Crash 2)", offset: 58, range: [0, 80], automatable: false }
+      - { id: "xtalk_cancel_rate_10_ride", name: "XTalk Cancel Rate 10 (Ride)", offset: 59, range: [0, 80], automatable: false }
+      - { id: "xtalk_cancel_rate_11_aux_1", name: "XTalk Cancel Rate 11 (Aux 1)", offset: 60, range: [0, 80], automatable: false }
+      - { id: "xtalk_cancel_rate_12_aux_2", name: "XTalk Cancel Rate 12 (Aux 2)", offset: 61, range: [0, 80], automatable: false }
+      - { id: "hi_hat_vh_14d_offset", name: "Hi-Hat VH-14D Offset", offset: 62, word: nib4, signed: true, range: [-100, 100], automatable: false }
+      - { id: "hi_hat_vh_14d_foot_splash_sens", name: "Hi-Hat VH-14D Foot Splash Sens", offset: 66, word: nib2, signed: true, range: [-10, 10], automatable: false }
+      - { id: "hi_hat_vh_14d_noise_cancel", name: "Hi-Hat VH-14D Noise Cancel", offset: 68, range: [0, 2], display: "1 + value", automatable: false }
+      - { id: "hi_hat_vh_14d_pressure_sens", name: "Hi-Hat VH-14D Pressure Sens", offset: 69, range: [0, 4], display: "1 + value", automatable: false }
+      - repeat: { as: trig, from: 1, count: 12, stride: 12, base: 70 }
+        section: "Analog Trigger {trig}"
+        caption: { row: "{td27_pad(trig)}", column: Trigger }
+        parameters:
+          - { id: "trig_type", name: "Trig Type", offset: 0, range: [0, 54], enum: trig_type, automatable: false }
+          - { id: "sensitivity", name: "Sensitivity", offset: 1, range: [0, 62], display: "1.0 + value * 0.5", automatable: false }
+          - { id: "rim_gain", name: "Rim Gain", offset: 2, range: [0, 32], display: "value * 0.1", automatable: false }
+          - { id: "threshold", name: "Threshold", offset: 3, range: [0, 31], automatable: false }
+          - { id: "curve", name: "Curve", offset: 4, range: [0, 7], enum: triganalog_curve, automatable: false }
+          - { id: "extnoisecancel", name: "ExtNoiseCancel", offset: 5, range: [0, 5], enum: extnoisecancel, automatable: false }
+          - { id: "head_rim_adjust", name: "Head/Rim Adjust", offset: 6, range: [0, 80], automatable: false }
+          - { id: "scan_time", name: "Scan Time", offset: 7, range: [0, 40], display: "value * 0.1", automatable: false }
+          - { id: "mask_time", name: "Mask Time", offset: 8, range: [0, 64], automatable: false }
+          - { id: "retrigger_cancel", name: "Retrigger Cancel", offset: 9, range: [0, 15], display: "1 + value", automatable: false }
+          - { id: "position_head", name: "Position Head", offset: 10, range: [0, 1], enum: off_on, automatable: false }
+          - { id: "position_rim", name: "Position Rim", offset: 11, range: [0, 1], enum: off_on, automatable: false }
+      - repeat: { as: dtrig, from: 1, count: 12, stride: 28, base: 214 }
+        section: "Digital Trigger {dtrig}"
+        caption: { row: "Digital {dtrig}", column: Digital Trigger }
+        parameters:
+          - { id: "sensitivity", name: "Sensitivity", offset: 1, range: [0, 62], display: "1.0 + value * 0.5", automatable: false }
+          - { id: "rim_gain", name: "Rim Gain", offset: 2, range: [0, 32], display: "value * 0.1", automatable: false }
+          - { id: "threshold", name: "Threshold", offset: 3, range: [0, 31], automatable: false }
+          - { id: "curve", name: "Curve", offset: 4, range: [0, 7], enum: triganalog_curve, automatable: false }
+          - { id: "extnoisecancel", name: "ExtNoiseCancel", offset: 5, range: [0, 5], enum: extnoisecancel, automatable: false }
+          - { id: "head_rim_adjust", name: "Head/Rim Adjust", offset: 6, range: [0, 80], automatable: false }
+          - { id: "scan_time", name: "Scan Time", offset: 7, range: [0, 40], display: "value * 0.1", automatable: false }
+          - { id: "mask_time", name: "Mask Time", offset: 8, range: [0, 64], automatable: false }
+          - { id: "retrigger_cancel", name: "Retrigger Cancel", offset: 9, range: [0, 15], display: "1 + value", automatable: false }
+          - { id: "position_detect_head", name: "Position Detect Head", offset: 10, range: [0, 1], enum: off_on, automatable: false }
+          - { id: "position_detect_rim", name: "Position Detect Rim", offset: 11, range: [0, 1], enum: off_on, automatable: false }
+          - { id: "advanced", name: "Advanced", offset: 12, length: 16, raw: true }
+
+  setlist:
+    label: Set List
+    size: 88
+    area: setlist_memory
+    recall: false
+    parameters:
+      - { id: "name", name: "Set List Name", offset: 0, length: 24, raw: true }
+      - repeat: { as: step, from: 1, count: 32, stride: 2, base: 24 }
+        section: "Steps"
+        caption: { row: "Step {step}", column: Step }
+        parameters:
+          - { id: "kit", name: "Kit", offset: 0, word: nib2, signed: true, range: [-1, 99], automatable: false, enum: setlist_step }
+
+banks:
+  kits:     { label: "Kits (100)",         patch: kit,          area: kit_memory,     slot_names: "{index + 1}" }
+  triggers: { label: "Trigger Banks (8)",  patch: trigger_bank, area: trigger_memory, slot_names: "{index + 1}" }
+  setlists: { label: "Set Lists (32)",     patch: setlist,      area: setlist_memory, slot_names: "{index + 1}" }
+
+enums:
+  # The Data List's instrument list (pp. 51-56): presets 0-728; a user sample (Inst Bank) reads as its number + 1
+  instruments: [
+    "Off", "1 Vintage24”SolidK", "2 HardWood Solid K", "3 Bubinga K", "4 Vintage 20” K", "5 Walnut Solid K",
+    "6 Birch 18” K", "7 Stainless 24” K", "8 Hard Wood K", "9 Walnut Cherry K", "10 Vintage 24” K", "11 Plastic Beater K",
+    "12 Close Mic K", "13 Wooden Beater K", "14 Solid K", "15 Deep Shell K", "16 Maple 18” K", "17 Off Mic K",
+    "18 Solid 20” K", "19 Open 24” K", "20 Open 18” K", "21 Beech K", "22 Soft Beater K", "23 Maple K",
+    "24 Birch K", "25 Resonance K", "26 Plugged Kick 1", "27 Plugged Kick 2", "28 Plugged Kick 3", "29 Tight Kick 1",
+    "30 Tight Kick 2", "31 Tight Kick 3", "32 Impact Kick", "33 Hybrid Kick", "34 Tronic Kick", "35 Hip Hop Kick 1",
+    "36 Hip Hop Kick 2", "37 Nu Hip Kick", "38 Minimal House K", "39 Early House Kick", "40 House Kick", "41 BreakBeats Kick1",
+    "42 BreakBeats Kick2", "43 DnB Kick 1", "44 DnB Kick 2", "45 DnB Kick 3", "46 DnB Kick 4", "47 Lo-Fi Kick",
+    "48 Hi Jumper Kick", "49 Lo Jumper Kick", "50 Enhance Kick", "51 Low Kick", "52 Jungle Kick", "53 Dance Kick",
+    "54 Dancer Kick", "55 ScratchPhat Kick", "56 Mellbourne Kick", "57 Big Step Kick", "58 Big Deep Kick", "59 Dirty Kick",
+    "60 Buzz Kick", "61 TR Beef Kick", "62 Electro Knock K", "63 RetroFuture Kick", "64 Hard Style Kick1", "65 Hard Style Kick2",
+    "66 Voice Kick 1", "67 Voice Kick 2", "68 Processed Kick 1", "69 Processed Kick 2", "70 Processed Kick 3", "71 Processed Kick 4",
+    "72 Processed Kick 5", "73 Processed Kick 6", "74 Processed Kick 7", "75 Processed Kick 8", "76 Analog Kick 1", "77 Analog Kick 2",
+    "78 Analog Kick 3", "79 CR-78 Kick", "80 TR-606 Kick", "81 TR-707 Kick", "82 TR-808 Kick 1", "83 TR-808 Kick 2",
+    "84 TR-808 Kick Long", "85 TR-909 Kick 1", "86 TR-909 Kick 2", "87 TR-909 Kick 3", "88 TR-909 Kick 4", "89 Soft 808 Kick 1",
+    "90 Soft 808 Kick 2", "91 Hard 808 Kick 1", "92 Hard 808 Kick 2", "93 Hard 909 Kick", "94 DR-110 Kick", "95 R-8 Kick",
+    "96 Synth Kick", "97 TR-Synth Kick 1", "98 TR-Synth Kick 2", "99 TR-Synth Kick 3", "100 Steel Fat S", "101 Steel Fat SR",
+    "102 Walnut Solid S", "103 Walnut Solid SR", "104 Hard Wood Fat S", "105 Hard Wood Fat SR", "106 Maple Open S", "107 Maple Open SR",
+    "108 Beech Fat S", "109 Beech Fat SR", "110 HardWood Open S", "111 HardWood Open SR", "112 Walnut Light S", "113 Walnut Light SR",
+    "114 Steel Open S", "115 Steel Open SR", "116 Mahogany S", "117 Mahogany SR", "118 Aluminium S", "119 Aluminium SR",
+    "120 Maple S", "121 Maple SR", "122 Steel S", "123 Steel SR", "124 Brass S", "125 Brass SR",
+    "126 Maple Piccolo S", "127 Maple Piccolo SR", "128 Hard Wood X", "129 Maple X", "130 Beech X", "131 Steel X",
+    "132 Walnut X", "133 Mahogany X", "134 Plugged X 1", "135 Plugged X 2", "136 Plugged X 3", "137 Tight Buzz X",
+    "138 Voice X", "139 Plugged Snare 1", "140 Plugged Snare 2", "141 Plugged Snare 3", "142 Plugged Snare 4", "143 Plugged Snare 5",
+    "144 Plugged Snare 6", "145 Plugged Snare 7", "146 House Snare", "147 House Low Snare", "148 Garage Snare", "149 Hip Hop Snare",
+    "150 Hip Snare", "151 Hop Snare", "152 Radio Snare", "153 DnB Snare 1", "154 DnB Snare 2", "155 DnB Snare 3",
+    "156 Dub Snare 1", "157 Dub Snare 2", "158 Dub Step Snare", "159 Disto Slap Snare", "160 Old School Snare", "161 RetroDance Snare",
+    "162 Fat Snare", "163 Fat Box Snare", "164 R-Box Lectro S", "165 ShortFbk Snare 1", "166 ShortFbk Snare 2", "167 Laser Snare",
+    "168 Echo Snare 1", "169 Echo Snare 2", "170 Gate Snare", "171 OD Break Snare", "172 OD Jungle Snare", "173 Flange Snare",
+    "174 106 Snare", "175 Tight-o-Gate S", "176 Stereofyer Snare", "177 R-Bright Snare", "178 Rimflection S", "179 DnBark Snare",
+    "180 Clap Slap Snare", "181 Slap Snare", "182 Ambient Snap S", "183 Low&Mid Shaper S", "184 Soprano Ring S", "185 LoFi FX Snare",
+    "186 Voice Snare", "187 Short Buzz Snare", "188 Electro Snare", "189 Processed Snare1", "190 Processed Snare2", "191 Processed Snare3",
+    "192 Processed Snare4", "193 Analog Snare 1", "194 Analog Snare 2", "195 CR-78 Snare", "196 TR-606 Snare", "197 TR-707 Snare 1",
+    "198 TR-707 Snare 2", "199 TR-808 Snare 1", "200 TR-808 Snare 2", "201 TR-909 Snare 1", "202 TR-909 Snare 2", "203 TR-909 S w/ Clap",
+    "204 DR-110 Snare", "205 CR-78 Rim", "206 TR-808 Rim", "207 TR-909 Rim", "208 Hard Wood 8”", "209 Hard Wood 8” R",
+    "210 Hard Wood 10”", "211 Hard Wood 10” R", "212 Hard Wood 12”", "213 Hard Wood 12” R", "214 Hard Wood 14”", "215 Hard Wood 14” R",
+    "216 Hard Wood 16”", "217 Hard Wood 16” R", "218 Bubinga 10”", "219 Bubinga 10” R", "220 Bubinga 12”", "221 Bubinga 12” R",
+    "222 Bubinga 14”", "223 Bubinga 14” R", "224 Bubinga 16”", "225 Bubinga 16” R", "226 Vintage 13”", "227 Vintage 13” R",
+    "228 Vintage 16”", "229 Vintage 16” R", "230 Stainless 12”", "231 Stainless 12” R", "232 Stainless 13”", "233 Stainless 13” R",
+    "234 Stainless 16”", "235 Stainless 16” R", "236 Stainless 18”", "237 Stainless 18” R", "238 Gong Drum 20”", "239 Beech 10”",
+    "240 Beech 10” R", "241 Beech 12”", "242 Beech 12” R", "243 Beech 13”", "244 Beech 13” R", "245 Beech 16”",
+    "246 Beech 16” R", "247 Maple 10”", "248 Maple 10” R", "249 Maple 12”", "250 Maple 12” R", "251 Maple 13”",
+    "252 Maple 13” R", "253 Maple 16”", "254 Maple 16” R", "255 Birch 12”", "256 Birch 12” R", "257 Birch 14”",
+    "258 Birch 14” R", "259 Birch 16”", "260 Birch 16” R", "261 Birch 18”", "262 Birch 18” R", "263 Shallow 10”",
+    "264 Shallow 10” R", "265 Shallow 12”", "266 Shallow 12” R", "267 Shallow 13”", "268 Shallow 13” R", "269 Shallow 16”",
+    "270 Shallow 16” R", "271 Plugged Tom 1 T1", "272 Plugged Tom 1 T2", "273 Plugged Tom 1 T3", "274 Plugged Tom 1 T4", "275 Plugged Tom 2 T1",
+    "276 Plugged Tom 2 T2", "277 Plugged Tom 2 T3", "278 Plugged Tom 3 T1", "279 Plugged Tom 3 T2", "280 Plugged Tom 3 T3", "281 Plugged Tom 4 T1",
+    "282 Plugged Tom 4 T2", "283 Plugged Tom 5 T1", "284 Plugged Tom 5 T2", "285 Plugged Tom 6 T1", "286 Plugged Tom 6 T2", "287 Analog Tom 1 T1",
+    "288 Analog Tom 1 T2", "289 Analog Tom 1 T3", "290 Analog Tom 1 T4", "291 Analog Tom 2 T1", "292 Analog Tom 2 T2", "293 Analog Tom 2 T3",
+    "294 Analog Tom 2 T4", "295 Analog Tom 3 T1", "296 Analog Tom 3 T2", "297 Analog Tom 3 T3", "298 Analog Tom 3 T4", "299 Analog Tom 4 T1",
+    "300 Analog Tom 4 T2", "301 Analog Tom 4 T3", "302 TR-707 Tom T1", "303 TR-707 Tom T2", "304 TR-707 Tom T3", "305 TR-808 Tom 1 T1",
+    "306 TR-808 Tom 1 T2", "307 TR-808 Tom 1 T3", "308 TR-808 Tom 1 T4", "309 TR-808 Tom 2 T1", "310 TR-808 Tom 2 T2", "311 TR-808 Tom 2 T3",
+    "312 TR-909 Tom 1 T1", "313 TR-909 Tom 1 T2", "314 TR-909 Tom 1 T3", "315 TR-909 Tom 1 T4", "316 TR-909 Tom 2 T1", "317 TR-909 Tom 2 T2",
+    "318 TR-909 Tom 2 T3", "319 Trad Lathed HH", "320 Trad Lathed HHE", "321 Dark & Warm HH", "322 Dark & Warm HHE", "323 Session HH",
+    "324 Session HHE", "325 Bright HH", "326 Bright HHE", "327 Heavy HH", "328 Heavy HHE", "329 Brush HH",
+    "330 Brush HHE", "331 Tambourine HH", "332 Tambourine HHE", "333 Club Hi-Hat", "334 Sharp Hi-Hat", "335 Hip Hi-Hat",
+    "336 House Hi-Hat", "337 DnB Hi-Hat", "338 Low Step Hi-Hat", "339 Voice Hi-Hat", "340 Spoke Hi-Hat", "341 Jingle Hi-Hat",
+    "342 CR-78 Hi-Hat", "343 CR-78 Metal HH", "344 TR-808 Hi-Hat", "345 TR-909 Hi-Hat", "346 Trad MedThin Rd", "347 Trad MedThin RdE",
+    "348 Trad MedThin RdB", "349 Dry & Heavy Rd", "350 Dry & Heavy RdE", "351 Dry & Heavy RdB", "352 Dark Rd", "353 Dark RdE",
+    "354 Dark RdB", "355 Bright Rd", "356 Bright RdE", "357 Bright RdB", "358 Light Rd", "359 Light RdE",
+    "360 Light RdB", "361 Dry & Dark Rd", "362 Dry & Dark RdE", "363 Dry & Dark RdB", "364 Brush Rd", "365 Brush RdE",
+    "366 Brush RdB", "367 Trad Thin Cr", "368 Trad Thin CrE", "369 Warm MedThin Cr", "370 Warm MedThin CrE", "371 Silvery Cr",
+    "372 Silvery CrE", "373 Legacy Thin Cr", "374 Legacy Thin CrE", "375 Power Medium Cr", "376 Power Medium CrE", "377 Eight-sided Cr",
+    "378 Eight-sided CrE", "379 Bright Thin Cr", "380 Bright Thin CrE", "381 Dark Cr", "382 Dark CrE", "383 Bright Cr",
+    "384 Bright CrE", "385 Heavy Cr", "386 Heavy CrE", "387 Thin Cr", "388 Thin CrE", "389 Brush Cr",
+    "390 Brush CrE", "391 Warm & Dark Ch", "392 Warm & Dark ChE", "393 Dark Swish Ch", "394 Dark Swish ChE", "395 70s Vintage Ch",
+    "396 70s Vintage ChE", "397 Mini China", "398 Mini China E", "399 Warm MedThin Sp", "400 Warm MedThin SpE", "401 BrightMedThin Sp",
+    "402 BrightMedThinSpE", "403 Chinese Type Sp", "404 Chinese Type SpE", "405 12”Ch+12”Ch St", "406 12”Ch+12”Ch StE", "407 10”Ch+8”Ch St",
+    "408 10”Ch+8”Ch StE", "409 18”Ch+11”TrashSt", "410 18”Ch+11”TrshStE", "411 Accent Cymbal", "412 Chime Cymbal", "413 Cross Cymbal 1",
+    "414 Cross Cymbal 2", "415 Mini Cymbal", "416 Metal Crasher", "417 Pair Cymbal 1", "418 Pair Cym 1 Smash", "419 Pair Cymbal 2",
+    "420 Pair Cym 2 Choke", "421 Sweep Crash", "422 Lo-Fi Crash", "423 Ambient Crash", "424 Verby Crash", "425 Phasing Crash",
+    "426 Voice Crash", "427 Trashy Ride", "428 Phasing Ride", "429 DnB Ride", "430 Mainly Bell Ride", "431 Cosmo Bell",
+    "432 Electra Bell", "433 Reflective Bell", "434 Reverse Crash", "435 Reverse Trash", "436 Reverse Ride", "437 Fat Box CloseHH",
+    "438 HipHop CloseHH 1", "439 HipHop CloseHH 2", "440 Analog Cymbal", "441 TR-808 Cymbal", "442 TR-606 Cymbal", "443 Finger Cymbal 1",
+    "444 Finger Cymbal 2", "445 Finger Cymbal 3", "446 Crotale", "447 Sleigh Bells", "448 Bell Tree", "449 Tree Chime",
+    "450 Pin Chime", "451 Tam Tam", "452 Gong", "453 Bend Gong", "454 Cowbell 1", "455 Cowbell 1 Tip",
+    "456 Cowbell 2", "457 Cowbell 2 Tip", "458 Cowbell 3", "459 Cowbell 4", "460 Cowbell 5", "461 Cowbell 6",
+    "462 Cowbell 7", "463 Mute Cowbell", "464 Hi Cowbell", "465 Agogo Hi", "466 Agogo Lo", "467 Wood Block Hi",
+    "468 Wood Block Lo", "469 Plastic Block Hi", "470 Plastic Block Lo", "471 Mini Block", "472 Temple Block Hi", "473 Temple Block Lo",
+    "474 Bongo Hi Open", "475 Bongo Hi Slap", "476 Bongo Lo Open", "477 Bongo Lo Slap", "478 Conga Open", "479 Conga Slap",
+    "480 Conga Bass", "481 Conga Gliss", "482 Tumba Open", "483 Tumba Slap", "484 Tumba Bass", "485 Tumba Gliss",
+    "486 Timbale Hi Open", "487 Timbale Hi Rim", "488 Timbale Hi Paila", "489 Timbale Mid Open", "490 Timbale Mid Rim", "491 Timbale MidPaila",
+    "492 Timbale Lo Open", "493 Timbale Lo Rim", "494 Timbale Lo Paila", "495 Cajon Open", "496 Cajon Edge", "497 Cajon Slap",
+    "498 Cajon Bass", "499 Pandeiro Open", "500 Pandeiro Slap", "501 Pandeiro Bass", "502 Pandeiro Jingle", "503 Djembe Open",
+    "504 Djembe Slap", "505 Djembe Bass", "506 Djembe Ears", "507 Pot Drum Side", "508 Pot Drum Bass", "509 Pot Drum Release",
+    "510 Pot Drum Side/Mt", "511 Tabla Na", "512 Tabla Ti", "513 Tabla Tin", "514 Tabla Tun", "515 Baya Ge",
+    "516 Baya Ge Slide", "517 Baya Gin", "518 Baya Ka", "519 Darabuka Open", "520 Darabuka Slap", "521 Darabuka Bass",
+    "522 Hira Taiko", "523 Hira Taiko Rim", "524 Nagado Taiko", "525 Nagado Taiko Rim", "526 Timpani Hi D", "527 Timpani Lo G",
+    "528 Doumdoumba", "529 Doumdoumba Rim", "530 Repinique", "531 Repinique Rim", "532 Tamborim", "533 Surdo",
+    "534 Bombo", "535 Bendir", "536 Tambourine 1", "537 Tambourine 2", "538 Tambourine 3", "539 Tambourine 4",
+    "540 Triangle 1", "541 Triangle 1 Mute", "542 Triangle 2", "543 Triangle 2 Mute", "544 Castanets", "545 Clapsticks",
+    "546 Claves 1", "547 Claves 2", "548 Afro Claves", "549 Guiro Slide", "550 Guiro Shot", "551 Maracas",
+    "552 Metal Maracas", "553 Shaker 1", "554 Shaker 2", "555 Shaker 3", "556 Caxixi", "557 Ganza",
+    "558 Chafchas", "559 Afuche", "560 African Bracelet", "561 African Jingle", "562 Ankle Beads", "563 Rain Stick",
+    "564 Vibra-Slap", "565 Ratchet", "566 Metal Perc 1", "567 Metal Perc 2", "568 Metal Perc 3", "569 Flex Metal",
+    "570 FlexMetal BendUp", "571 Waterphone Hit", "572 CR-78 Bongo", "573 CR-78 Cowbell", "574 CR-78 Claves", "575 CR-78 Guiro",
+    "576 CR-78 Maracas", "577 CR-78 Tambourine", "578 CR-78 Metal Beat", "579 TR-808 Conga Hi", "580 TR-808 Conga Mid", "581 TR-808 Conga Lo",
+    "582 TR-808 Cowbell 1", "583 TR-808 Cowbell 2", "584 TR-808 Cowbell 3", "585 TR-808 Claves", "586 TR-808 Maracas", "587 TR-707 Cowbell",
+    "588 TR-727 Agogo", "589 DR-55 Claves", "590 Clap", "591 Hand Clap", "592 Single Clap", "593 Flamenco Clap",
+    "594 Claps", "595 Torio Clap", "596 Echo Clap", "597 Room Clap", "598 Metal Room Clap", "599 Big Hall Clap",
+    "600 Ambience Clap 1", "601 Ambience Clap 2", "602 Ambience Clap 3", "603 Short Clap", "604 Afro Clap", "605 Laid Back Clap",
+    "606 Stereo Gater", "607 Shaker Clap", "608 Fat EDM Clap 1", "609 Fat EDM Clap 2", "610 Noise Clap 1", "611 Noise Clap 2",
+    "612 White Nz Clap", "613 House Clap", "614 Minimal Clap", "615 Hip Hop Clap", "616 Gate S Clap 1", "617 Multi Clap",
+    "618 Dist Clap", "619 Bongo Clap", "620 TR-707 Clap", "621 TR-808 Clap 1", "622 TR-808 Clap 2", "623 TR-808 Verb Clap",
+    "624 TR-909 Clap 1", "625 TR-909 Clap 2", "626 TR-909 Dist Clap", "627 R8 Clap", "628 DR-110 Clap", "629 MC Clap",
+    "630 Finger Snap", "631 Dry Snap", "632 Dense Click", "633 Room Delay Clave", "634 Pulse", "635 High Q",
+    "636 Dyna Filter", "637 Random Noise 1", "638 Random Noise 2", "639 Beep", "640 Fat Beep", "641 Disto Beep",
+    "642 Techno Beef", "643 Space Beep", "644 Voice Beep", "645 Super Low", "646 Prevision", "647 Ejector",
+    "648 Echoic Shot", "649 Super Shot", "650 Rusty Iron", "651 Digi Cup", "652 Bright Slap", "653 Abstract Noise",
+    "654 Industrial 1", "655 Industrial 2", "656 Junk", "657 Electro Bell", "658 Emergency", "659 Discovery",
+    "660 Cave", "661 Stomped Box", "662 Low Stomper", "663 HH FX", "664 Sub Heart Beat", "665 LP Noise",
+    "666 Afro Stomp", "667 Disto Shaker", "668 Synth Drum 1", "669 Synth Drum 2", "670 Synth Drum 3", "671 Air Horn",
+    "672 Kick Low Freq 1", "673 Kick Low Freq 2", "674 Kick Low Freq 3", "675 Kick Low Freq 4", "676 Sub Kick 1", "677 Sub Kick 2",
+    "678 Sub Kick 3", "679 Sub Kick Distort", "680 Sub Drop 1", "681 Sub Drop 2", "682 Sub Drop 3", "683 Low Boom",
+    "684 Dance Hi Lo", "685 EDM Growler Low", "686 Kick Tack Sub", "687 Kick DnBStereofy", "688 Attack 1", "689 Attack 2",
+    "690 Attack 3", "691 Attack 4", "692 Attack 5", "693 Attack 6", "694 Snare Trap Back", "695 Snare Low Mid",
+    "696 Snare Shake", "697 Snare More Fat", "698 Snare Buzz 1", "699 Snare Buzz 2", "700 Noise 1", "701 Noise 2",
+    "702 Noise 3", "703 Noise 4", "704 Noise 5", "705 Noise 6", "706 Noise 7", "707 Noise 8",
+    "708 White Noise 1", "709 White Noise 2", "710 Sweep Noise", "711 Glitch Nz 1", "712 Glitch Nz 2", "713 Glitch Nz 3",
+    "714 Elec Tom Drop 1", "715 Elec Tom Drop 2", "716 Sine Wave 1kHz", "717 Sine Wave C", "718 Triangle Wave C", "719 Square Wave C",
+    "720 SawtoothWave C 1", "721 SawtoothWave C 2", "722 Synth Bass C 1", "723 Synth Bass C 2", "724 Super Saw C", "725 Brush Snare",
+    "726 Brush Snare Rim", "727 Brush Tom 12”", "728 Brush Tom 14”",
+  ]
+  off_on: ["Off", "On"]
+  overhead_template: ["1:Clear", "2:Warm", "3:Dry", "4:Mild", "5:Bright", "6:Other 1", "7:Other 2", "8:Other 3", "9:Other 4", "10:Other 5", "11:Other 6", "12:Other 7", "13:Other 8", "14:Other 9"]
+  note_or_off: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110", "111", "112", "113", "114", "115", "116", "117", "118", "119", "120", "121", "122", "123", "124", "125", "126", "127", "Off"]
+  mastercomp_switch: ["Off", "Comp On"]
+  mastercomp_type: ["Single Soft Comp", "Single Hard Comp", "Single Limiter", "Single Parallel", "2BAND Soft Comp", "2BAND Hard Comp", "2BAND Limiter", "2BAND Parallel"]
+  mastercomp_ratio: ["1:1", "2:1", "3:1", "4:1", "8:1", "16:1", "32:1", "100:1"]
+  mastercomp_knee: ["Hard", "Soft 1", "Soft 2", "Soft 3"]
+  low_eq_type: ["Shelv", "Peak"]
+  low_freq: ["20Hz", "25Hz", "31.5Hz", "40Hz", "50Hz", "63Hz", "80Hz", "100Hz", "125Hz", "160Hz", "200Hz", "250Hz", "315Hz", "400Hz", "500Hz", "630Hz", "800Hz", "1KHz"]
+  low_q: ["0.5", "1.0", "2.0", "4.0", "8.0"]
+  mid_1_freq: ["20Hz", "25Hz", "31.5Hz", "40Hz", "50Hz", "63Hz", "80Hz", "100Hz", "125Hz", "160Hz", "200Hz", "250Hz", "315Hz", "400Hz", "500Hz", "630Hz", "800Hz", "1kHz", "1.25kHz", "1.6kHz", "2kHz", "2.5kHz", "3.15kHz", "4kHz", "5kHz", "6.3kHz", "8kHz", "10kHz", "12.5kHz", "16kHz"]
+  high_freq: ["1kHz", "1.25kHz", "1.6kHz", "2kHz", "2.5kHz", "3.15kHz", "4kHz", "5kHz", "6.3kHz", "8kHz", "10kHz", "12.5kHz", "16kHz"]
+  mfx_type: ["Delay", "Tape Echo", "Reverse Delay", "3TAP Pan Delay", "OD->Delay", "DS->Delay", "Chorus", "Space-D", "OD->Chorus", "DS->Chorus", "Phaser A", "Phaser B", "Step Phaser", "Flanger", "Reverb", "Long Reverb", "Super Filter", "Filter+Drive", "Auto Wah", "OD/DS->TWAH", "LOFI Compress", "Distortion", "Overdrive", "Saturator", "T-Scream", "Bit Crusher", "Isolator", "Ring Modulator", "Pitch Shifter", "Auto Pan"]
+  pan: ["L30", "L29", "L28", "L27", "L26", "L25", "L24", "L23", "L22", "L21", "L20", "L19", "L18", "L17", "L16", "L15", "L14", "L13", "L12", "L11", "L10", "L9", "L8", "L7", "L6", "L5", "L4", "L3", "L2", "L1", "CTR", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15", "R16", "R17", "R18", "R19", "R20", "R21", "R22", "R23", "R24", "R25", "R26", "R27", "R28", "R29", "R30"]
+  mute_group_send: ["Off", "1", "2", "3", "4", "5", "6", "7", "8"]
+  sub_inst_switch: ["Off", "Sub On"]
+  layer_type: ["Mix", "Fade1", "Fade2", "Xfade", "Switch"]
+  eq_switch: ["Off", "EQ On"]
+  mfx_assign: ["MFX1", "MFX2", "MFX3"]
+  position_area: ["Inside-5", "Inside-4", "Inside-3", "Inside-2", "Inside-1", "Default", "Outside+1", "Outside+2", "Outside+3", "Outside+4", "Outside+5"]
+  overhead_send_filter_select: ["Bypass", "Filter 1", "Filter 2", "Filter 3", "Filter 4"]
+  inst_bank: ["Preset", "User Sample"]
+  dynamic_enhancer_switch: ["Off", "Normal", "Wide"]
+  user_sample_transient_type: ["Type1", "Type2", "Type3", "Type4"]
+  transient_attack_type: ["Normal", "Wide 1", "Wide 2"]
+  mfx_dry_wet: ["MFX Only", "Dry+MFX"]
+  comp_type: ["Kick 1", "Kick 2", "Snare 1", "Snare 2", "Tom 1", "Tom 2", "Cymbal 1", "Cymbal 2", "Soft Comp", "Hard Comp", "Limiter"]
+  pad_knee: ["Hard", "Soft1", "Soft2", "Soft3"]
+  room_switch: ["Off", "Room/Reverb On"]
+  room_type: ["Room", "Reverb"]
+  overhead_switch: ["Off", "Overhead On"]
+  mic_type: ["Type 1", "Type 2", "Type 3", "Type 4", "Type 5", "Type 6", "Type 7", "Type 8", "Type 9", "Type 10"]
+  output_width: ["Default", "Wide +1", "Wide +2", "Wide +3", "Wide +4", "Wide +5", "Wide +6"]
+  filter_1_type: ["Thru", "Lo Cut", "Hi Cut", "Lo Shelv", "Hi Shelv", "Peaking"]
+  phase_left: ["Normal", "Inverse"]
+  feedback_mode: ["Normal", "Cross"]
+  hf_damp: ["200", "250", "315", "400", "500", "630", "800", "1000", "1250", "1600", "2000", "2500", "3150", "4000", "5000", "6300", "8000", "Bypass"]
+  mfx_mode: ["S", "M", "L", "S+M", "S+L", "M+L", "S+M+L"]
+  filter_type: ["Off", "Lpf", "Hpf"]
+  cutoff_freq: ["200", "250", "315", "400", "500", "630", "800", "1000", "1250", "1600", "2000", "2500", "3150", "4000", "5000", "6300", "8000"]
+  mfx_mode2: ["4-Stage", "8-Stage", "12-Stage"]
+  mfx_polarity: ["Inverse", "Synchro"]
+  mfx_type2: ["Room1", "Room2", "Stage1", "Stage2", "Hall1", "Hall2"]
+  pre_lpf: ["16", "20", "25", "32", "40", "50", "63", "80", "100", "125", "160", "200", "250", "315", "400", "500", "630", "800", "1000", "1250", "1600", "2000", "2500", "3150", "4000", "5000", "6300", "8000", "10000", "12500", "15000", "Bypass"]
+  pre_hpf: ["Bypass", "16", "20", "25", "32", "40", "50", "63", "80", "100", "125", "160", "200", "250", "315", "400", "500", "630", "800", "1000", "1250", "1600", "2000", "2500", "3150", "4000", "5000", "6300", "8000", "10000", "12500", "15000"]
+  eq_low_freq: ["200", "400"]
+  eq_high_freq: ["2000", "4000", "8000"]
+  filter_type2: ["Lpf", "Bpf", "Hpf", "Notch"]
+  filter_slope: ["-12", "-24", "-36"]
+  modulation_wave: ["Tri", "Sqr", "Sin", "SAW1", "SAW2"]
+  filter_type3: ["Lpf", "Bpf"]
+  mfx_polarity2: ["Up", "Down"]
+  drive_type: ["Overdrive", "Distortion"]
+  amp_type: ["Small", "Built-In", "2-Stack", "3-Stack"]
+  touch_wah_polarity: ["Down", "Up"]
+  pre_filter_type: ["1", "2", "3", "4", "5", "6"]
+  lofi_type: ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  mod_wave: ["Tri", "Sqr", "Sin", "SAW1", "SAW2", "Trp"]
+  room_type2: ["Small Studio 1", "Small Studio 2", "Small Studio 3", "Small Studio 4", "Large Studio 1", "Large Studio 2", "Large Studio 3", "Large Studio 4", "Live House 1", "Live House 2", "Live House 3", "Live House 4", "Stage 1", "Stage 2", "Stage 3", "Stage 4", "Middle Hall 1", "Middle Hall 2", "Middle Hall 3", "Middle Hall 4"]
+  reverb_type: ["Room1", "Room2", "Hall1", "Hall2", "Plate"]
+  vedit_head_type: ["Clear", "Coated", "Pinstripe"]
+  vedit_muffling: ["Off", "Tape1", "Tape2", "Tape3", "Tape4", "Blanket1", "Blanket2", "Blanket3", "Weight1", "Weight2"]
+  vedit_beater_type: ["Felt1", "Felt2", "Wood", "Plastic1", "Plastic2"]
+  vedit_low_level: ["-5", "-4", "-3", "-2", "-1", "Normal", "+1", "+2", "+3", "+4", "+5"]
+  vedit_low_decay: ["-2", "-1", "Normal", "+1", "+2"]
+  vedit_muffling2: ["Off", "Tape1", "Tape2", "Tape3", "Tape4", "Tape5", "Tape6", "Tape7", "Donut1", "Donut2"]
+  vedit_strainer_adjust: ["Loose1", "Loose2", "Loose3", "Medium1", "Medium2", "Medium3", "Tight1", "Tight2", "Tight3"]
+  vedit_wire_level: ["-4", "-3", "-2", "-1", "Normal", "+1", "+2", "+3", "+4", "+5"]
+  vedit_muffling3: ["Off", "Tape1", "Tape2", "Tape3", "Tape4", "Tape5", "Felt1", "Felt2", "Felt3", "Felt4"]
+  vedit_fixed: ["Normal", "Press", "Close", "Half", "Open"]
+  vedit_thickness: ["Thin-5", "Thin-4", "Thin-3", "Thin-2", "Thin-1", "Standard", "Thick+1", "Thick+2", "Thick+3", "Thick+4", "Thick+5"]
+  vedit_muffling4: ["Off", "Tape1", "Tape2", "Tape3", "Tape4", "Tape5", "Tape6", "Tape7", "Tape8", "Tape9", "Tape10", "Tape11", "Tape12", "Tape13", "Tape14", "Tape15", "Tape16", "Tape17", "Tape18", "Tape19"]
+  vedit_sizzle_type: ["Off", "Rivet", "Chain", "Beads"]
+  vedit_ping_color: ["Light2", "Light1", "Standard", "Heavy1", "Heavy2"]
+  master_assign: ["Phones Only", "Phones+Master(L+R)"]
+  direct_assign_kick: ["Off", "Direct 1", "Direct 2", "Direct 1+2(L+R)", "Master Direct L", "Master Direct R", "Master Direct L+R"]
+  master_output_mode: ["Normal", "Direct"]
+  locut_frequency: ["20", "25", "31.5", "40", "50", "63", "80", "100", "125", "160", "200"]
+  click_sound: ["Metronome", "Click", "Voice", "Beep 1", "Beep 2", "Tek Click", "Sticks", "Claves", "Wood Block", "Cowbell", "Agogo", "Triangle", "Tambourine", "Maracas", "Cabasa"]
+  mix_in_gain: ["0", "+6", "+12"]
+  hi_hat_cc_max: ["90", "127"]
+  trig_type: ["KDA22", "KD222", "KD200", "KD180L", "KD140", "KD120", "KD85", "KD10", "KD9", "KD8", "KD7", "KT10", "KT9", "PDA120", "PDA100", "PDA140F", "PD128", "PD125X", "PD125", "PD108", "PD105X", "PD105", "PD85", "PDX100", "PDX12", "PDX8", "PDX6", "PD8", "VH13", "VH12", "VH11", "VH10", "CY16RT", "CY15R", "CY14CT", "CY14RT", "CY14C", "CY13R", "CY12CT", "CY12C", "CY12R/C", "CY8", "CY5", "BT1", "BT1 Sens", "PAD1", "PAD2", "PAD3", "RT30K", "RT30HR", "RT30H Sn", "RT30H Tm", "RT10K", "RT10S", "RT10T"]
+  triganalog_curve: ["Linear", "EXP1", "EXP2", "LOG1", "LOG2", "Spline", "Loud1", "Loud2"]
+  extnoisecancel: ["Off", "1", "2", "3", "4", "5"]
+  setlist_step: ["End", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99", "100"]

@@ -1,0 +1,103 @@
+# Alesis Midiverb II
+#
+# From the MIDIVERB II Instruction Manual (6 pages): "The Programs" (p. 4) and "MIDI Program Change"
+# and "MIDI Channel Assign" (p. 5). The unit has a MIDI In and Thru and no MIDI Out, and answers
+# program changes only (the manual gives no SysEx or controllers), so it can't be read: PatchScribe
+# keeps its program with the project and sends it.
+#
+# What the manual says:
+#   - 100 programs, 00-99: 00 defeats the effect; 01-29 reverbs, 30-39 gated reverbs (30-34 with a
+#     light tail, 35-39 clean), 40-49 reverse reverbs (45 and 49 "Bloom", 47 and 48 regenerated),
+#     50-59 flanges (50, 53 and 57 triggered), 60-69 choruses, 70-89 single echoes, and 90-99 a
+#     2-tap delay, a 3-tap panning delay, a multitap reverb, a multitap pan, a thickener, two
+#     stereo generators and three regenerated echoes. The programs have no other names.
+#   - CHAN 01-16 (mode 1): program changes on that channel call up MIDI patches 01-32, each the
+#     program assigned to it at the panel, which PatchScribe can't know.
+#   - CHAN 00 (mode 2): program changes on any channel call up the programs directly, patch 01-99
+#     for programs 01-99 and patch 100 for 00. This definition needs mode 2.
+#
+# The programs' names are the program chart's (the Alesis "MIDIVERB II Program Chart", one page): the
+# reverbs' size, tone and decay (01 Small Bright .1 sec .. 29 XLarge Warm 15.0 sec), the gates'
+# and reverses' lengths, the flanges, choruses and delays by name or time, and bank 9's effects.
+# Read from a poor scan: 45 Bloom 1's "8 sec" (could have been 6), 86's 250 msec (or 260) and 89's
+# 460 msec (or 480); the chart's right edge is cut off, so 93 "Multitap Revers..", 94
+# "Thickener/Froze..", 95-96 "Stereo Generat.." and 97-99 "Regenerated De.." are completed from the
+# manual, which calls 92-93 a multitap reverb and a multitap pan where the chart says Multitap and
+# Multitap Reverse (the chart is followed), and 94 a thickener. The founder checked those programs
+# on the unit 2026-12-01 and found these names right.
+#
+# Checked on the founder's unit 2026-12-01, set to CHAN 00: program change values 0, 64 and 99
+# (on channel 1) call up programs 01, 65 and 00, so a program p is value p - 1, and 00 is 99.
+
+schema: patchscribe/device/v0
+id: alesis.midiverb2
+manufacturer: Alesis
+model: Midiverb II
+status: experimental
+authors: [ "Jeff Boone" ]
+docs: [ "MIDIVERB II Instruction Manual: The Programs (p. 4), MIDI Program Change and MIDI Channel Assign (p. 5)" ]
+editor: cards
+# One menu to show: a window about half the size of the other synths' (the header's buttons need 960).
+editor_size: { min: [960, 520], default: [1000, 600] }
+
+midi:
+  # The channel program changes go out on. A unit on CHAN 00 hears every channel, so this matters
+  # only to other units on the same cable (its MIDI Thru).
+  device_id:
+    name: Channel
+    default: 0
+    range: [0, 15]
+    display: "value + 1"
+  timing:
+    bytes_per_second: 3125
+    gap_after_message_ms: 1
+    gap_after_bulk_ms: 0
+
+messages:
+  # Program change on the chosen channel (any channel reaches a unit on CHAN 00): patch numbers
+  # 01-100 are values 0-99, and patch 100 is program 00.
+  program_change:
+    template: "C{dev} {pc}"
+    fields:
+      pc: "if(value == 0, 99, value - 1)"
+
+patches:
+  program:
+    label: Program
+    size: 1
+    # Not a dump of the unit's: its program, kept with the project and sent on load.
+    send: parameters
+    parameters:
+      - { id: program, name: "Program", widget: menu, offset: 0, range: [0, 99], default: 1, param: 0, message: program_change, enum: programs, section: Program }
+
+enums:
+  # The program chart's names (Alesis, "MIDIVERB II Program Chart"): each reverb's size, tone and
+  # decay, each gate's and reverse's length, each delay's time. Read from a poor scan and checked on
+  # the unit where it was unclear; see the header.
+  programs: [
+    "00 Defeat", "01 Small Bright · 0.1 s", "02 Small Bright · 0.2 s", "03 Small Bright · 0.3 s",
+    "04 Medium Warm · 1.1 s", "05 Medium Bright · 0.6 s", "06 Large Bright · 1.2 s", "07 Large Dark · 1.0 s",
+    "08 Medium Dark · 0.6 s", "09 Medium Dark · 0.5 s", "10 Medium Bright · 0.6 s", "11 Medium Bright · 0.8 s",
+    "12 Large Warm · 1.0 s", "13 Large Warm · 1.1 s", "14 Medium Dark · 1.0 s", "15 Medium Bright · 1.1 s",
+    "16 Medium Bright · 1.15 s", "17 Large Bright · 1.6 s", "18 Large Dark · 1.7 s", "19 Medium Bright · 1.65 s",
+    "20 Medium Bright · 1.9 s", "21 Large Warm · 2.2 s", "22 Large Warm · 1.75 s", "23 Large Bright · 1.45 s",
+    "24 Large Dark · 2.2 s", "25 Large Warm · 2.3 s", "26 Large Bright · 2.4 s", "27 Large Bright · 2.5 s",
+    "28 XLarge Warm · 5.0 s", "29 XLarge Warm · 15.0 s", "30 Slow Gate · 100 ms", "31 Slow Gate · 200 ms",
+    "32 Slow Gate · 250 ms", "33 Slow Gate · 400 ms", "34 Slow Gate · 450 ms", "35 Fast Gate · 150 ms",
+    "36 Fast Gate · 75 ms", "37 Fast Gate · 200 ms", "38 Fast Gate · 100 ms", "39 Fast Gate · 175 ms",
+    "40 Reverse · 400 ms", "41 Reverse · 450 ms", "42 Reverse · 250 ms", "43 Reverse · 200 ms",
+    "44 Reverse · 150 ms", "45 Bloom 1 · 8 s", "46 Reverse · 500 ms", "47 Reverse Regen · 2 s",
+    "48 Reverse Regen · 8 s", "49 Bloom 2 · 7 s", "50 Triggered Flange 1", "51 Flange Pan 1",
+    "52 Flange Pan 2", "53 Triggered Flange 2", "54 Flange Pan 3", "55 Flange Pan 4",
+    "56 Flange Pan 5", "57 Triggered Flange 3", "58 Flange Pan 6", "59 Flange Pan 7",
+    "60 Light Chorus 1", "61 Light Chorus 2", "62 Medium Chorus 1", "63 Medium Chorus 2",
+    "64 Medium Chorus 3", "65 Deep Chorus 1", "66 Deep Chorus 2", "67 Deep Chorus 3",
+    "68 Fast Chorus 1", "69 Fast Chorus 2", "70 Delay · 35 ms", "71 Delay · 55 ms",
+    "72 Delay · 75 ms", "73 Delay · 115 ms", "74 Delay · 140 ms", "75 Delay · 155 ms",
+    "76 Delay · 160 ms", "77 Delay · 170 ms", "78 Delay · 175 ms", "79 Delay · 180 ms",
+    "80 Delay · 185 ms", "81 Delay · 195 ms", "82 Delay · 205 ms", "83 Delay · 210 ms",
+    "84 Delay · 220 ms", "85 Delay · 240 ms", "86 Delay · 250 ms", "87 Delay · 275 ms",
+    "88 Delay · 375 ms", "89 Delay · 460 ms", "90 2-Tap Ambient", "91 3-Tap Pan",
+    "92 Multitap", "93 Multitap Reverse", "94 Thickener", "95 Stereo Generator 1",
+    "96 Stereo Generator 2", "97 Regenerated Delay 1", "98 Regenerated Delay 2", "99 Regenerated Delay 3"
+  ]
