@@ -18,7 +18,13 @@ name="patchscribe-tools-${TOOLS_VERSION}-macos"
 dest="$root/tools"
 if [[ ! -x "$dest/$name/patchscribe-validate" ]]; then
     mkdir -p "$dest"
-    curl -fsSL -o "$dest/$name.zip" "https://github.com/$repo/releases/download/tools-${TOOLS_VERSION}/$name.zip"
+    # Through gh when it's logged in (in Actions, with the job's token), which also reaches a private
+    # repository's release; otherwise the public download link.
+    if command -v gh > /dev/null && gh auth status > /dev/null 2>&1; then
+        gh release download "tools-${TOOLS_VERSION}" -R "$repo" -p "$name.zip" -D "$dest" --clobber
+    else
+        curl -fsSL -o "$dest/$name.zip" "https://github.com/$repo/releases/download/tools-${TOOLS_VERSION}/$name.zip"
+    fi
     ditto -x -k "$dest/$name.zip" "$dest"
     rm "$dest/$name.zip"
 fi

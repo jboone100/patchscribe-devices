@@ -67,6 +67,8 @@ jobs:
 
       - name: Check
         if: steps.which.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}  # gets the tools from this repo's release
         run: xargs scripts/check.sh --screenshots screenshots < definitions.txt
 
       - name: Keep the editor images
