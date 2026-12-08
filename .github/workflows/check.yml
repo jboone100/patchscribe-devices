@@ -28,7 +28,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Contributions are dedicated under CC0 (CONTRIBUTING.md): every commit signed off.
+      # Contributions are dedicated under CC0 (CONTRIBUTING.md): every commit signed off. Noted
+      # here; the job fails on it at the end, after the definitions are checked too.
       - name: Commits signed off
         if: github.event_name == 'pull_request'
         env:
@@ -37,12 +38,17 @@ jobs:
           missing=""
           for commit in $(git rev-list --no-merges "$BASE"..HEAD); do
             git show -s --format=%B "$commit" | grep -q '^Signed-off-by: ' \
-              || missing+="$(git show -s --format='%h %s' "$commit")"$'\n'
+              || missing+="- $(git show -s --format='%h %s' "$commit")"$'\n'
           done
           if [[ -n "$missing" ]]; then
-            echo "These commits aren't signed off (git commit -s; CONTRIBUTING.md, Your contribution's license):"
-            echo "$missing"
-            exit 1
+            {
+              echo "## Commits not signed off"
+              echo
+              echo "Sign off each commit (\`git commit -s\`) to dedicate it under CC0 (CONTRIBUTING.md, *Your contribution's license*):"
+              echo
+              printf '%s' "$missing"
+              echo
+            } | tee signoff.md
           fi
 
       - name: Definitions to check
@@ -86,10 +92,19 @@ jobs:
         run: |
           mkdir -p result
           echo "${{ github.event.pull_request.number }}" > result/pr.txt
-          cp summary.md result/ 2>/dev/null || echo "No definitions changed." > result/summary.md
+          cat signoff.md > result/summary.md 2>/dev/null || true
+          if [[ -f summary.md ]]; then cat summary.md >> result/summary.md
+          elif [[ "${{ steps.which.outputs.count }}" == 0 ]]; then echo "No definitions changed." >> result/summary.md
+          else echo "The definitions weren't checked: see [the run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)." >> result/summary.md
+          fi
       - uses: actions/upload-artifact@v5
         if: always() && github.event_name == 'pull_request'
         with:
           name: result
           path: result/
           retention-days: 7
+
+      - name: Fail on commits not signed off
+        if: github.event_name == 'pull_request'
+        run: |
+          if [[ -f signoff.md ]]; then cat signoff.md; exit 1; fi
