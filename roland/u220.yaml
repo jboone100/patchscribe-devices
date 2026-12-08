@@ -269,3 +269,4 @@ banks:
   timbres:  { label: "Timbres (128)",       patch: timbre,       area: timbre_memory, slot_names: "{index + 1}" }
   patches:  { label: "Patches (64)",        patch: patch,        area: patch_memory,  slot_names: "{index + 1}" }
   rhythms:  { label: "Rhythm Setups (4)",   patch: rhythm_setup, area: rhythm_memory, slot_names: "{index + 1}" }
+# Test pull request for the checks (closed without merging).
