@@ -1,7 +1,8 @@
-# Posts the definition check's result on its pull request, with a link to the editor images. A
-# separate workflow because the check runs without write access (a pull request from a fork gets a
-# read-only token); this one runs from main's copy, reads only the check's artifact, and runs no code
-# from the pull request.
+# Posts the definition check's result on its pull request, with the editor images in it. A separate
+# workflow because the check runs without write access (a pull request from a fork gets a read-only
+# token); this one runs from main's copy, reads only the check's artifacts, and runs no code from the
+# pull request. The images go on the screenshots branch (scripts/publish-screenshots.sh), so the
+# comment can show them.
 name: Comment on the pull request
 
 on:
@@ -12,15 +13,31 @@ on:
 permissions:
   pull-requests: write
   actions: read
+  contents: write  # the screenshots branch only
 
 jobs:
   comment:
     if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     steps:
+      # main's copy, for scripts/publish-screenshots.sh.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
       - uses: actions/download-artifact@v5
         with:
           name: result
+          path: result
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/download-artifact@v5
+        continue-on-error: true  # none when no definition was checked
+        with:
+          name: screenshots
+          path: shots
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
 
@@ -31,7 +48,7 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
         run: |
-          pr="$(tr -cd '0-9' < pr.txt)"
+          pr="$(tr -cd '0-9' < result/pr.txt)"
           [[ -n "$pr" ]] || exit 0
           run="https://github.com/$REPO/actions/runs/$RUN_ID"
           artifact="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "screenshots") | .id')"
@@ -39,10 +56,23 @@ jobs:
             echo "<!-- patchscribe-check -->"
             if [[ "$CONCLUSION" == success ]]; then echo "**Definition check passed.**"; else echo "**Definition check failed** ([the run]($run))."; fi
             echo
-            head -c 60000 summary.md
+            head -c 30000 result/summary.md
             echo
+            if [[ -d shots ]] && scripts/publish-screenshots.sh "$pr" "$RUN_ID" shots > images.md; then
+              if [[ -s images.md ]]; then
+                echo "### The editor these definitions make"
+                echo
+                echo "Every card, as a new record at the editor's default size. Click one for full size."
+                echo
+                # Cut short at a whole line, under GitHub's limit for a comment.
+                awk '{ n += length($0) + 1; if (n > 30000) { print "\n</details>\n\n_More images than a comment holds: the rest are in the zip below._"; exit } print }' images.md
+              fi
+            elif [[ -n "$artifact" ]]; then
+              echo "The editor images couldn't be shown here: [download them]($run/artifacts/$artifact) (kept 30 days)."
+            fi
             if [[ -n "$artifact" ]]; then
-              echo "The editor these definitions make, every card: [download the images]($run/artifacts/$artifact) (kept 30 days)."
+              echo
+              echo "<sub>All the images in one zip: [download]($run/artifacts/$artifact) (kept 30 days).</sub>"
             fi
           } > body.md
           # One comment per pull request, updated on each run.

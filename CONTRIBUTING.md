@@ -66,8 +66,9 @@ One instrument per pull request. The check on it runs the same tools:
 
 - every definition must load and pass validation (step 1);
 - a definition marked `community` or `verified` must also pass steps 2 and 3 with its fixtures;
-- the editor's images are drawn and attached to the run, linked from a comment on the pull
-  request, so reviewers see the layout.
+- the editor's images are drawn and shown in a comment on the pull request (updated on each push),
+  so reviewers see the layout without the hardware. They're kept on the `screenshots` branch while
+  the pull request is open, and for 30 days after.
 
 A maintainer reviews the layout and the captures, and may ask for a capture of something specific.
 Once it's merged, `index.yaml` lists it (a workflow updates it), and PatchScribe users can install it
